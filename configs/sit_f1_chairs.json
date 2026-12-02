@@ -1,0 +1,62 @@
+{
+  "sit_002_FBX": {
+    "seat_center_xy": [
+      0.22736547038090937,
+      -0.23945830768626325
+    ],
+    "seat_height": 0.4585,
+    "yaw_deg": -4.9,
+    "seat_width": 0.28,
+    "seat_depth": 0.28,
+    "seat_thickness": 0.04,
+    "support_interval_s": [
+      7.54,
+      14.46
+    ]
+  },
+  "sit_005_FBX": {
+    "seat_center_xy": [
+      -0.6999610115040354,
+      -0.7342078361276431
+    ],
+    "seat_height": 0.4675,
+    "yaw_deg": -1.6,
+    "seat_width": 0.28,
+    "seat_depth": 0.28,
+    "seat_thickness": 0.04,
+    "support_interval_s": [
+      8.0,
+      14.36
+    ]
+  },
+  "sit_006_FBX": {
+    "seat_center_xy": [
+      -0.5667185133525117,
+      -0.5005021273173672
+    ],
+    "seat_height": 0.5955,
+    "yaw_deg": -4.3,
+    "seat_width": 0.28,
+    "seat_depth": 0.28,
+    "seat_thickness": 0.04,
+    "support_interval_s": [
+      9.18,
+      16.18
+    ]
+  },
+  "sit_007_FBX": {
+    "seat_center_xy": [
+      -0.586780146829205,
+      -0.49137260996
+    ],
+    "seat_height": 0.6095,
+    "yaw_deg": -3.8,
+    "seat_width": 0.28,
+    "seat_depth": 0.28,
+    "seat_thickness": 0.04,
+    "support_interval_s": [
+      6.48,
+      10.88
+    ]
+  }
+}
