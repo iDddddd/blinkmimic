@@ -1,0 +1,758 @@
+{
+  "schema_version": 1,
+  "source": {
+    "path": "/home/user/Documents/roboparty_f1/robolab/robolab/assets/robots/f1.py",
+    "sha256": "f76cb4d081172f4121b67f009cacbaa2d44d28c9aa09e0a5209705b8d56deec8",
+    "snapshot_path": "tests/fixtures/f1_robolab_reference.py",
+    "extraction": "AST literal motor dictionaries; 25 active joints selected by exact joint name"
+  },
+  "profiles": {
+    "conservative_robolab": {
+      "limit_policy": "minimum_of_urdf_and_reference",
+      "gain_policy": "explicit_reference_stiffness_and_damping",
+      "armature_policy": "explicit_reference_armature",
+      "joints": {
+        "left_hip_roll_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 147.19,
+          "damping": 5.0,
+          "armature": 0.037284
+        },
+        "left_hip_pitch_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 147.19,
+          "damping": 5.0,
+          "armature": 0.037284
+        },
+        "left_hip_yaw_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755,
+          "stiffness": 115.23,
+          "damping": 5.0,
+          "armature": 0.029188
+        },
+        "left_knee_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 147.19,
+          "damping": 5.0,
+          "armature": 0.037284
+        },
+        "left_ankle_pitch_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.5,
+          "stiffness": 105.57,
+          "damping": 5.0,
+          "armature": 0.02674
+        },
+        "left_ankle_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 39.37,
+          "damping": 2.51,
+          "armature": 0.009972
+        },
+        "right_hip_roll_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 147.19,
+          "damping": 5.0,
+          "armature": 0.037284
+        },
+        "right_hip_pitch_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 147.19,
+          "damping": 5.0,
+          "armature": 0.037284
+        },
+        "right_hip_yaw_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755,
+          "stiffness": 115.23,
+          "damping": 5.0,
+          "armature": 0.029188
+        },
+        "right_knee_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 147.19,
+          "damping": 5.0,
+          "armature": 0.037284
+        },
+        "right_ankle_pitch_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.5,
+          "stiffness": 105.57,
+          "damping": 5.0,
+          "armature": 0.02674
+        },
+        "right_ankle_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 39.37,
+          "damping": 2.51,
+          "armature": 0.009972
+        },
+        "waist_pitch_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 9.42,
+          "stiffness": 39.37,
+          "damping": 2.51,
+          "armature": 0.019944
+        },
+        "waist_roll_joint": {
+          "effort_limit_sim": 10.0,
+          "velocity_limit_sim": 13.07,
+          "stiffness": 39.37,
+          "damping": 2.51,
+          "armature": 0.010373
+        },
+        "waist_yaw_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755,
+          "stiffness": 115.23,
+          "damping": 5.0,
+          "armature": 0.029188
+        },
+        "left_shoulder_pitch_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 39.37,
+          "damping": 2.51,
+          "armature": 0.009972
+        },
+        "left_shoulder_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 39.37,
+          "damping": 2.51,
+          "armature": 0.009972
+        },
+        "left_shoulder_yaw_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 20.18,
+          "damping": 1.28,
+          "armature": 0.005113
+        },
+        "left_elbow_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 20.18,
+          "damping": 1.28,
+          "armature": 0.005113
+        },
+        "left_wrist_pitch_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 20.18,
+          "damping": 1.28,
+          "armature": 0.005113
+        },
+        "right_shoulder_pitch_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 39.37,
+          "damping": 2.51,
+          "armature": 0.009972
+        },
+        "right_shoulder_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 39.37,
+          "damping": 2.51,
+          "armature": 0.009972
+        },
+        "right_shoulder_yaw_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 20.18,
+          "damping": 1.28,
+          "armature": 0.005113
+        },
+        "right_elbow_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 20.18,
+          "damping": 1.28,
+          "armature": 0.005113
+        },
+        "right_wrist_pitch_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 20.18,
+          "damping": 1.28,
+          "armature": 0.005113
+        }
+      }
+    },
+    "user_20261025": {
+      "source": {
+        "snapshot_path": "tests/fixtures/f1_user_actuators_20261025.txt",
+        "sha256": "6c3e7f715ae9bfdac0666b11b48786b6dca97ca2814a3e84c2e2527d6b8c4a51",
+        "extraction": "AST literal ImplicitActuatorCfg dictionaries; exact 25 active joint names"
+      },
+      "limit_policy": "explicit_user_limits",
+      "gain_policy": "explicit_user_stiffness_and_damping",
+      "armature_policy": "explicit_user_armature",
+      "joints": {
+        "left_hip_roll_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 62.77,
+          "damping": 3.0,
+          "armature": 0.0159
+        },
+        "left_hip_pitch_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 62.77,
+          "damping": 3.0,
+          "armature": 0.0159
+        },
+        "left_hip_yaw_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755,
+          "stiffness": 31.42,
+          "damping": 1.5,
+          "armature": 0.00796
+        },
+        "left_knee_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 62.77,
+          "damping": 3.0,
+          "armature": 0.0159
+        },
+        "left_ankle_pitch_joint": {
+          "effort_limit_sim": 24.0,
+          "velocity_limit_sim": 16.5,
+          "stiffness": 31.42,
+          "damping": 1.5,
+          "armature": 0.00796
+        },
+        "left_ankle_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 16.66,
+          "damping": 0.8,
+          "armature": 0.002249876
+        },
+        "right_hip_roll_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 62.77,
+          "damping": 3.0,
+          "armature": 0.0159
+        },
+        "right_hip_pitch_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 62.77,
+          "damping": 3.0,
+          "armature": 0.0159
+        },
+        "right_hip_yaw_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755,
+          "stiffness": 31.42,
+          "damping": 1.5,
+          "armature": 0.00796
+        },
+        "right_knee_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 62.77,
+          "damping": 3.0,
+          "armature": 0.0159
+        },
+        "right_ankle_pitch_joint": {
+          "effort_limit_sim": 24.0,
+          "velocity_limit_sim": 16.5,
+          "stiffness": 31.42,
+          "damping": 1.5,
+          "armature": 0.00796
+        },
+        "right_ankle_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 16.66,
+          "damping": 0.8,
+          "armature": 0.002249876
+        },
+        "waist_pitch_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 9.42,
+          "stiffness": 16.66,
+          "damping": 0.8,
+          "armature": 0.002249876
+        },
+        "waist_roll_joint": {
+          "effort_limit_sim": 10.0,
+          "velocity_limit_sim": 13.07,
+          "stiffness": 16.66,
+          "damping": 0.8,
+          "armature": 0.002249876
+        },
+        "waist_yaw_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755,
+          "stiffness": 31.42,
+          "damping": 1.5,
+          "armature": 0.00796
+        },
+        "left_shoulder_pitch_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 16.0,
+          "damping": 0.8,
+          "armature": 0.002249876
+        },
+        "left_shoulder_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 16.0,
+          "damping": 0.8,
+          "armature": 0.002249876
+        },
+        "left_shoulder_yaw_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 6.0,
+          "damping": 0.3,
+          "armature": 0.0007375
+        },
+        "left_elbow_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 6.0,
+          "damping": 0.3,
+          "armature": 0.0007375
+        },
+        "left_wrist_pitch_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 6.0,
+          "damping": 0.3,
+          "armature": 0.0007375
+        },
+        "right_shoulder_pitch_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 16.0,
+          "damping": 0.8,
+          "armature": 0.002249876
+        },
+        "right_shoulder_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 16.0,
+          "damping": 0.8,
+          "armature": 0.002249876
+        },
+        "right_shoulder_yaw_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 6.0,
+          "damping": 0.3,
+          "armature": 0.0007375
+        },
+        "right_elbow_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 6.0,
+          "damping": 0.3,
+          "armature": 0.0007375
+        },
+        "right_wrist_pitch_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 6.0,
+          "damping": 0.3,
+          "armature": 0.0007375
+        }
+      }
+    },
+    "robolab_s_pd": {
+      "source": {
+        "path": "/home/user/Documents/roboparty_f1/robolab/robolab/assets/robots/f1_s_pd.py",
+        "sha256": "1449e8ed27b3bf738b3c7807ed5dd23945fb503193693d64dc72de9b77e8f5ff",
+        "snapshot_path": "tests/fixtures/f1_s_pd_reference.py",
+        "extraction": "AST literal ImplicitActuatorCfg dictionaries; exact25 active joint names"
+      },
+      "limit_policy": "explicit_user_limits",
+      "gain_policy": "explicit_reference_stiffness_and_damping",
+      "armature_policy": "explicit_reference_armature",
+      "action_scale": 0.25,
+      "joints": {
+        "left_hip_roll_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 196.4428,
+          "damping": 6.548,
+          "armature": 0.037284
+        },
+        "left_hip_pitch_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 105.7768,
+          "damping": 3.526,
+          "armature": 0.037284
+        },
+        "left_hip_yaw_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755,
+          "stiffness": 58.9328,
+          "damping": 1.964,
+          "armature": 0.029188
+        },
+        "left_knee_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 91.6732,
+          "damping": 3.056,
+          "armature": 0.037284
+        },
+        "left_ankle_pitch_joint": {
+          "effort_limit_sim": 24.0,
+          "velocity_limit_sim": 16.5,
+          "stiffness": 105.7772,
+          "damping": 3.526,
+          "armature": 0.02674
+        },
+        "left_ankle_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 114.5912,
+          "damping": 3.82,
+          "armature": 0.009972
+        },
+        "right_hip_roll_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 196.4428,
+          "damping": 6.548,
+          "armature": 0.037284
+        },
+        "right_hip_pitch_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 105.7768,
+          "damping": 3.526,
+          "armature": 0.037284
+        },
+        "right_hip_yaw_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755,
+          "stiffness": 58.9328,
+          "damping": 1.964,
+          "armature": 0.029188
+        },
+        "right_knee_joint": {
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708,
+          "stiffness": 91.6732,
+          "damping": 3.056,
+          "armature": 0.037284
+        },
+        "right_ankle_pitch_joint": {
+          "effort_limit_sim": 24.0,
+          "velocity_limit_sim": 16.5,
+          "stiffness": 105.7772,
+          "damping": 3.526,
+          "armature": 0.02674
+        },
+        "right_ankle_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 114.5912,
+          "damping": 3.82,
+          "armature": 0.009972
+        },
+        "waist_pitch_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 9.42,
+          "stiffness": 101.1104,
+          "damping": 3.37,
+          "armature": 0.019944
+        },
+        "waist_roll_joint": {
+          "effort_limit_sim": 10.0,
+          "velocity_limit_sim": 13.07,
+          "stiffness": 101.1104,
+          "damping": 3.37,
+          "armature": 0.019944
+        },
+        "waist_yaw_joint": {
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755,
+          "stiffness": 51.5648,
+          "damping": 1.719,
+          "armature": 0.029188
+        },
+        "left_shoulder_pitch_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 16.7696,
+          "damping": 0.559,
+          "armature": 0.009972
+        },
+        "left_shoulder_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 19.0984,
+          "damping": 0.637,
+          "armature": 0.009972
+        },
+        "left_shoulder_yaw_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 11.4592,
+          "damping": 0.382,
+          "armature": 0.005113
+        },
+        "left_elbow_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 10.186,
+          "damping": 0.34,
+          "armature": 0.005113
+        },
+        "left_wrist_pitch_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 13.7512,
+          "damping": 0.458,
+          "armature": 0.005113
+        },
+        "right_shoulder_pitch_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 16.7696,
+          "damping": 0.559,
+          "armature": 0.009972
+        },
+        "right_shoulder_roll_joint": {
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85,
+          "stiffness": 19.0984,
+          "damping": 0.637,
+          "armature": 0.009972
+        },
+        "right_shoulder_yaw_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 11.4592,
+          "damping": 0.382,
+          "armature": 0.005113
+        },
+        "right_elbow_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 10.186,
+          "damping": 0.34,
+          "armature": 0.005113
+        },
+        "right_wrist_pitch_joint": {
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184,
+          "stiffness": 13.7512,
+          "damping": 0.458,
+          "armature": 0.005113
+        }
+      }
+    },
+    "robolab_h_pd": {
+      "source": {
+        "path": "/home/user/Documents/roboparty_f1/robolab/robolab/assets/robots/f1_h_pd.py",
+        "sha256": "4cf93069d9e30bc1b8151b098cc12d1932f61392a6b95ca798dbdc3a9ddd50d4",
+        "snapshot_path": "tests/fixtures/f1_h_pd_reference.py",
+        "extraction": "AST literal ImplicitActuatorCfg dictionaries; exact25 active joint names"
+      },
+      "limit_policy": "explicit_user_limits",
+      "gain_policy": "explicit_reference_stiffness_and_damping",
+      "armature_policy": "explicit_reference_armature",
+      "action_scale": 0.5,
+      "joints": {
+        "left_hip_roll_joint": {
+          "stiffness": 60.0,
+          "damping": 2.0,
+          "armature": 0.037284,
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708
+        },
+        "left_hip_pitch_joint": {
+          "stiffness": 60.0,
+          "damping": 2.0,
+          "armature": 0.037284,
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708
+        },
+        "left_hip_yaw_joint": {
+          "stiffness": 50.0,
+          "damping": 2.0,
+          "armature": 0.029188,
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755
+        },
+        "left_knee_joint": {
+          "stiffness": 60.0,
+          "damping": 2.0,
+          "armature": 0.037284,
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708
+        },
+        "left_ankle_pitch_joint": {
+          "stiffness": 40.0,
+          "damping": 1.5,
+          "armature": 0.02674,
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.5
+        },
+        "left_ankle_roll_joint": {
+          "stiffness": 40.0,
+          "damping": 1.5,
+          "armature": 0.009972,
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85
+        },
+        "right_hip_roll_joint": {
+          "stiffness": 60.0,
+          "damping": 2.0,
+          "armature": 0.037284,
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708
+        },
+        "right_hip_pitch_joint": {
+          "stiffness": 60.0,
+          "damping": 2.0,
+          "armature": 0.037284,
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708
+        },
+        "right_hip_yaw_joint": {
+          "stiffness": 50.0,
+          "damping": 2.0,
+          "armature": 0.029188,
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755
+        },
+        "right_knee_joint": {
+          "stiffness": 60.0,
+          "damping": 2.0,
+          "armature": 0.037284,
+          "effort_limit_sim": 60.0,
+          "velocity_limit_sim": 15.708
+        },
+        "right_ankle_pitch_joint": {
+          "stiffness": 40.0,
+          "damping": 1.5,
+          "armature": 0.02674,
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.5
+        },
+        "right_ankle_roll_joint": {
+          "stiffness": 40.0,
+          "damping": 1.5,
+          "armature": 0.009972,
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85
+        },
+        "waist_pitch_joint": {
+          "stiffness": 40.0,
+          "damping": 1.5,
+          "armature": 0.019944,
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 9.42
+        },
+        "waist_roll_joint": {
+          "stiffness": 40.0,
+          "damping": 1.5,
+          "armature": 0.019944,
+          "effort_limit_sim": 10.0,
+          "velocity_limit_sim": 13.07
+        },
+        "waist_yaw_joint": {
+          "stiffness": 50.0,
+          "damping": 2.0,
+          "armature": 0.029188,
+          "effort_limit_sim": 36.0,
+          "velocity_limit_sim": 16.755
+        },
+        "left_shoulder_pitch_joint": {
+          "stiffness": 30.0,
+          "damping": 1.0,
+          "armature": 0.009972,
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85
+        },
+        "left_shoulder_roll_joint": {
+          "stiffness": 30.0,
+          "damping": 1.0,
+          "armature": 0.009972,
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85
+        },
+        "left_shoulder_yaw_joint": {
+          "stiffness": 30.0,
+          "damping": 1.0,
+          "armature": 0.005113,
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184
+        },
+        "left_elbow_joint": {
+          "stiffness": 30.0,
+          "damping": 1.0,
+          "armature": 0.005113,
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184
+        },
+        "left_wrist_pitch_joint": {
+          "stiffness": 12.0,
+          "damping": 1.0,
+          "armature": 0.005113,
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184
+        },
+        "right_shoulder_pitch_joint": {
+          "stiffness": 30.0,
+          "damping": 1.0,
+          "armature": 0.009972,
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85
+        },
+        "right_shoulder_roll_joint": {
+          "stiffness": 30.0,
+          "damping": 1.0,
+          "armature": 0.009972,
+          "effort_limit_sim": 15.0,
+          "velocity_limit_sim": 18.85
+        },
+        "right_shoulder_yaw_joint": {
+          "stiffness": 30.0,
+          "damping": 1.0,
+          "armature": 0.005113,
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184
+        },
+        "right_elbow_joint": {
+          "stiffness": 30.0,
+          "damping": 1.0,
+          "armature": 0.005113,
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184
+        },
+        "right_wrist_pitch_joint": {
+          "stiffness": 12.0,
+          "damping": 1.0,
+          "armature": 0.005113,
+          "effort_limit_sim": 6.0,
+          "velocity_limit_sim": 15.184
+        }
+      }
+    }
+  }
+}
