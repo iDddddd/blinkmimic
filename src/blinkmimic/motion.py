@@ -25,6 +25,7 @@ class MotionLib:
         self.device = device
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
         ps, qs, js = [], [], []
+        archived = []
         lens = []
         for f in files:
             p, quat, j, src_fps = load_motion(f)
@@ -32,15 +33,41 @@ class MotionLib:
             # resample to 50 Hz
             T_src = p.shape[0]
             dur = (T_src - 1) / src_fps
-            n = int(np.floor(dur / CONTROL_DT)) + 1
+            # Already at control rate: avoid losing the final frame to float rounding.
+            n = T_src if src_fps == 1 / CONTROL_DT else int(np.floor(dur / CONTROL_DT)) + 1
+            if n < 2:
+                raise ValueError(f"{f}: motion is too short for 50 Hz training (needs at least {CONTROL_DT:g} s)")
             t = torch.arange(n, dtype=torch.float32) * CONTROL_DT * src_fps
             i0 = torch.clamp(t.floor().long(), max=T_src - 2)
             a = (t - i0.float()).clamp(0, 1)
-            p = p[i0] * (1 - a[:, None]) + p[i0 + 1] * a[:, None]
-            j = j[i0] * (1 - a[:, None]) + j[i0 + 1] * a[:, None]
-            quat = quat_slerp(quat[i0], quat[i0 + 1], a)
+            if getattr(kin, 'tracking_profile', None) not in ('forward_nominal_v1', 'forward_randomized_v1', 'forward_randomized_linkage_v1'):
+                p = p[i0] * (1 - a[:, None]) + p[i0 + 1] * a[:, None]
+                j = j[i0] * (1 - a[:, None]) + j[i0 + 1] * a[:, None]
+                quat = quat_slerp(quat[i0], quat[i0 + 1], a)
             ps.append(p), qs.append(quat), js.append(j)
             lens.append(n)
+            archived.append({})
+            if getattr(kin, 'tracking_profile', None) in ('forward_nominal_v1', 'forward_randomized_v1', 'forward_randomized_linkage_v1'):
+                if src_fps != 50.:
+                    raise ValueError('Forward nominal profile requires original 50 Hz NPZ')
+                with np.load(f, allow_pickle=False) as z:
+                    # Some converted clips only store poses. Preserve each saved
+                    # velocity when present, and derive missing fields per clip.
+                    if 'joint_vel' in z and 'joint_names' in z:
+                        jn = list(z['joint_names'])
+                        ji = [jn.index(name) for name in kin.joint_names]
+                        archived[-1]['qd'] = torch.tensor(z['joint_vel'][:,ji],dtype=torch.float32)
+                    if 'body_names' in z:
+                        bn = list(z['body_names'])
+                        bi = [bn.index(name) for name in kin.tracked_bodies]
+                        pelvis = bn.index('pelvis')
+                        for field, root_key, body_key in (('body_lin_vel_w','v','bv'),
+                                                          ('body_ang_vel_w','w','bw')):
+                            if field in z:
+                                archived[-1][root_key] = torch.tensor(z[field][:,pelvis],dtype=torch.float32)
+                                archived[-1][body_key] = torch.tensor(z[field][:,bi],dtype=torch.float32)
+                if any(not torch.isfinite(x).all() for x in archived[-1].values()):
+                    raise ValueError(f'{f}: nonfinite reference velocity')
         self.clip_len = torch.tensor(lens, device=device)
         self.clip_start = torch.cumsum(torch.cat((torch.zeros(1, dtype=torch.long), torch.tensor(lens[:-1], dtype=torch.long))), 0).to(device)  # dtype: one clip gives an empty (float) tensor
         self.clip_end = self.clip_start + self.clip_len - 1  # last valid frame (inclusive)
@@ -61,6 +88,10 @@ class MotionLib:
         cat = lambda xs: torch.cat(xs).to(device)  # noqa: E731
         self.root_p, self.root_R, self.root_v, self.root_w = cat(root_p), cat(root_R), cat(root_v), cat(root_w)
         self.q, self.qd = cat(jq), cat(jqd)
+        for start, n, saved in zip(self.clip_start.tolist(), lens, archived):
+            for key, dest in (('v',self.root_v), ('w',self.root_w), ('qd',self.qd)):
+                if key in saved:
+                    dest[start:start+n].copy_(saved[key].to(device))
         with torch.no_grad():
             bp, bR, bv, bw = [], [], [], []
             for s in range(0, self.num_frames, 65536):
@@ -68,6 +99,10 @@ class MotionLib:
                 out = kin.forward(self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e])
                 bp.append(out[0]), bR.append(out[1]), bv.append(out[2]), bw.append(out[3])
             self.body_p, self.body_R, self.body_v, self.body_w = torch.cat(bp), torch.cat(bR), torch.cat(bv), torch.cat(bw)
+        for start, n, saved in zip(self.clip_start.tolist(), lens, archived):
+            for key, dest in (('bv',self.body_v), ('bw',self.body_w)):
+                if key in saved:
+                    dest[start:start+n].copy_(saved[key].to(device))
         # per-frame static goal parts: q, qd, root velocities in the root frame
         Rt = self.root_R.transpose(-1, -2)
         self.root_v_local = (Rt @ self.root_v.unsqueeze(-1)).squeeze(-1)
@@ -92,7 +127,13 @@ class MotionLib:
 
     @staticmethod
     def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
-        files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
+        patterns = (robot.motion_glob,) if isinstance(robot.motion_glob, str) else robot.motion_glob
+        files = sorted({f for pattern in patterns for f in glob.glob(os.path.join(path, pattern))})
+        if not files:
+            raise ValueError(f"No reference motions found in {path} (patterns: {patterns})")
+        names = [os.path.splitext(os.path.basename(f))[0] for f in files]
+        if len(names) != len(set(names)):
+            raise ValueError(f"Duplicate motion names in {path}; keep one format per clip")
         return MotionLib(files, kin, device, robot.load_motion)
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:

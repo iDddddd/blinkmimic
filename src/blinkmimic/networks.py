@@ -35,18 +35,26 @@ class RunningNorm(nn.Module):
     no_sync: bool = False
 
     @torch.no_grad()
-    def update(self, x: torch.Tensor):
+    def update(self, x: torch.Tensor, mask: torch.Tensor | None = None):
         x = x.reshape(-1, x.shape[-1]).float()
         if not RunningNorm.no_sync and self.count >= self.max_count:
             return
-        n = x.shape[0]
-        m, v = x.mean(0), x.var(0, unbiased=False)
+        if mask is None:
+            n = x.shape[0]
+            m, v = x.mean(0), x.var(0, unbiased=False)
+        else:
+            keep = mask.reshape(-1, 1)
+            n = keep.sum().to(x.dtype)
+            safe = torch.where(keep, x, 0.0)
+            m = safe.sum(0) / n.clamp_min(1)
+            v = torch.where(keep, (safe - m).square(), 0.0).sum(0) / n.clamp_min(1)
         tot = self.count + n
         delta = m - self.mean
-        mean = self.mean + delta * n / tot
-        var = (self.var * self.count + v * n + delta**2 * self.count * n / tot) / tot
-        if RunningNorm.no_sync:
-            live = self.count < self.max_count
+        denom = tot.clamp_min(1)
+        mean = self.mean + delta * n / denom
+        var = (self.var * self.count + v * n + delta**2 * self.count * n / denom) / denom
+        if RunningNorm.no_sync or mask is not None:
+            live = (self.count < self.max_count) & (n > 0)
             self.mean.copy_(torch.where(live, mean, self.mean))
             self.var.copy_(torch.where(live, var, self.var))
             self.count.copy_(torch.where(live, tot, self.count))
@@ -81,7 +89,10 @@ class WorldModel(nn.Module):
     """
 
     def __init__(self, num_j: int, xi_dim: int, use_prev_action: bool = False, hidden=(2048, 2048, 2048),
-                 contact_modes: bool = False, structured: bool = False, dt: float = 0.02):  # fmt: skip
+                 contact_modes: bool = False, structured: bool = False, dt: float = 0.02, chair_slice=None,
+                 motor_effort: bool = False, ankle_chair: bool = False, seat_slide: bool = False,
+                 foot_landing: bool = False, self_collision: bool = False, unbounded_motor_effort: bool = False,
+                 motor_effort_components: bool = False):  # fmt: skip
         """``contact_modes`` (InstantTrack): the last layer predicts the two feet's next-step ground contact
         and one increment head per contact mode (flight, left, right, double support); the increment is the
         mixture of the heads weighted by the predicted mode probabilities, so each head stays smooth within
@@ -89,6 +100,7 @@ class WorldModel(nn.Module):
         super().__init__()
         self.num_j = num_j
         self.use_prev_action = use_prev_action
+        self.chair_slice = chair_slice
         self.contact_modes = contact_modes
         # ``structured`` = semi-implicit integration (positions follow the predicted velocities,
         # the net predicts velocity increments plus small position corrections)
@@ -104,8 +116,65 @@ class WorldModel(nn.Module):
         # scale of the plain frame-local increments, used to normalize the training loss (equal to out_norm
         # unless ``structured`` changes what the network outputs)
         self.inc_norm = RunningNorm(self.out_dim, eps=1e-4)
+        # A transition-cost head, supervised by actual applied motor effort over
+        # all physical substeps. Disabled models keep their original state dict.
+        self.unbounded_motor_effort = unbounded_motor_effort
+        self.motor_effort_components = motor_effort_components
+        self.motor_effort_head = mlp(self.in_dim, [128, 128], 5 if motor_effort_components else 1,
+                                     act=nn.SiLU) if motor_effort else None
+        self.ankle_chair_head = mlp(self.in_dim, [128, 128], 1, act=nn.SiLU) if ankle_chair else None
+
+        self.seat_slide_head = mlp(self.in_dim, [128, 128], 1, act=nn.SiLU) if seat_slide else None
+        self.foot_landing_head = mlp(self.in_dim, [128, 128], 1, act=nn.SiLU) if foot_landing else None
+
+        self.self_collision_head = mlp(self.in_dim, [128, 128], 1, act=nn.SiLU) if self_collision else None
+        if self.self_collision_head is not None:
+            nn.init.constant_(self.self_collision_head[-1].bias, -5.)
+
+    def self_collision(self, S, a, a_prev, xi_n):
+        if self.self_collision_head is None:
+            raise ValueError('World model self-collision head is disabled')
+        x = self.in_norm(self.inputs(S, a, a_prev, xi_n))
+        return 4 * run_mlp(self.self_collision_head, x).squeeze(-1).sigmoid()
+
+    def foot_landing(self, S, a, a_prev, xi_n):
+        if self.foot_landing_head is None:
+            raise ValueError('World model foot-landing head is disabled')
+        x = self.in_norm(self.inputs(S, a, a_prev, xi_n))
+        return 2 * run_mlp(self.foot_landing_head, x).squeeze(-1).sigmoid()
+
+    def seat_slide(self, S, a, a_prev, xi_n):
+        if self.seat_slide_head is None or self.chair_slice is None:
+            raise ValueError('World model seat-slide head requires chair context')
+        x = self.in_norm(self.inputs(S, a, a_prev, xi_n))
+        cost = run_mlp(self.seat_slide_head, x).squeeze(-1).sigmoid()
+        enabled = xi_n[..., self.chair_slice.start + 5] > 0
+        return torch.where(enabled, cost, torch.zeros_like(cost))
+
+    def ankle_chair(self, S, a, a_prev, xi_n):
+        if self.ankle_chair_head is None or self.chair_slice is None:
+            raise ValueError('World model ankle-chair head requires chair context')
+        x = self.in_norm(self.inputs(S, a, a_prev, xi_n))
+        count = 2 * run_mlp(self.ankle_chair_head, x).squeeze(-1).sigmoid()
+        enabled = xi_n[..., self.chair_slice.start + 5] > 0
+        return torch.where(enabled, count, torch.zeros_like(count))
+
+    def motor_effort(self, S, a, a_prev, xi_n):
+        if self.motor_effort_head is None:
+            raise ValueError('World model motor effort head is disabled')
+        x = self.in_norm(self.inputs(S, a, a_prev, xi_n))
+        score = run_mlp(self.motor_effort_head, x)
+        if self.motor_effort_components:
+            # Full-body and ankle physical motors are clipped; the two joint-side
+            # waist torques after the linkage transmission need not be <= 1.
+            return torch.cat((score[..., :1].sigmoid(), nn.functional.softplus(score[..., 1:3]),
+                              score[..., 3:4].sigmoid(), nn.functional.softplus(score[..., 4:])), -1)
+        score = score.squeeze(-1)
+        return nn.functional.softplus(score) if self.unbounded_motor_effort else score.sigmoid()
 
     def inputs(self, S, a, a_prev, xi_n):
+        from .chairs import relative_chair_context
+        xi_n = relative_chair_context(S, xi_n, self.chair_slice)
         if self.use_prev_action:
             return torch.cat((invariant_features(S), a, a_prev, xi_n), -1)
         return torch.cat((invariant_features(S), a, xi_n), -1)

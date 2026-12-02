@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import time
+
+from blinkmimic.getup_schedule import MOTOR_TORQUE_TASKS
+from blinkmimic.tracking import SwanLabTracker, add_tracking_args, probe_metrics
+from blinkmimic.in_place import (add_in_place_args, in_place_config, validate_in_place_resume,
+                                in_place_sums, IN_PLACE_SUMS, IN_PLACE_LOG_COLUMNS)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--robot", type=str, default="g1", help="robot package under blinkmimic/ (g1)")
+parser.add_argument("--robot", type=str, default="g1", help="robot: g1, f1_25dof (alias: f1), f1_25dof_linkage, f1_25dof_motor_pd")
 parser.add_argument("--num_envs", type=int, default=4096)
-parser.add_argument("--iterations", type=int, default=320_000)
+parser.add_argument("--iterations", type=int, default=6000)
 parser.add_argument("--buffer_steps", type=int, default=1000)
 parser.add_argument("--utd", type=float, default=0.4, help="updates per vectorized simulator step")
 parser.add_argument("--horizon", type=int, default=32)
@@ -49,6 +56,17 @@ parser.add_argument("--pi_ema", type=float, default=0.0,
 parser.add_argument("--warmup_steps", type=int, default=64, help="sim steps before any update")
 parser.add_argument("--contact_reward", type=float, default=0.0,
                     help="weight of the contact-matching / anti-slip reward term in imagination (evaluation reward unchanged)")
+parser.add_argument('--getup_torque_curriculum', action='store_true',
+                    help='F1 lie_004/005: flexible get-up, physical standing exam every 200 iterations')
+parser.add_argument('--getup_peak_power_threshold_w', type=float, default=1000., help='get-up curriculum: soft threshold on total positive motor power (W)')
+parser.add_argument('--getup_peak_power_weight', type=float, default=1., help='get-up curriculum: squared relative peak power excess penalty (0 disables penalty)')
+parser.add_argument('--motor_torque_weight', type=float, default=None,
+                    help='base weight on normalized applied motor torque (F1 linkage robot)')
+parser.add_argument('--motor_torque_scope', choices=('linkage', 'full_body'), default=None,
+                    help='base reward covers four linkage motors (legacy) or all 25 physical motors')
+for axis in ('waist_pitch', 'waist_roll', 'ankle_pitch'):
+    parser.add_argument(f'--{axis}_torque_weight', type=float, default=0.,
+                        help='additional full_body weight; mapped waist joint axis or mean of both ankle motors')
 # ---- method changes of this release (defaults = SuperMimic baseline; scripts/train.sh sets the released recipe) ----
 parser.add_argument("--wm_structured", action="store_true",
                     help="semi-implicit world model: velocity increments + position corrections on top of the trapezoidal drift")
@@ -125,11 +143,40 @@ parser.add_argument("--ckpt_minutes", type=float, default=3.0, help="also checkp
 parser.add_argument("--max_hours", type=float, default=None, help="stop after this much training wall-clock")
 parser.add_argument("--log_every", type=int, default=50)
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
+parser.add_argument('--chair_geometry', choices=('solid', 'seat'), default='solid',
+                    help='new training: solid ground-to-seat block; seat retains legacy thin surface')
+parser.add_argument('--ankle_chair_weight', type=float, default=None,
+                    help='ankle-chair collision penalty weight; default 0.5 with chairs, otherwise 0')
+parser.add_argument('--seat_slide_weight', type=float, default=None,
+                    help='seated butt-to-chair slip penalty; default 0.5 with F1 chairs, 0 disables')
+parser.add_argument('--foot_landing_weight', type=float, default=0.,
+                    help='all-motion ground-touchdown pre-impact speed penalty; 0 disables')
+parser.add_argument('--foot_landing_speed_std', type=float, default=.5,
+                    help='speed scale in m/s for the bounded physics-step touchdown cost')
+parser.add_argument('--foot_landing_force_threshold', type=float, default=1.,
+                    help='per-foot summed ground normal force threshold in N')
+parser.add_argument('--chair_thickness_min', type=float, default=None, metavar='METERS',
+                    help='uniform chair thickness from this minimum to sampled seat height at reset; requires solid geometry')
+parser.add_argument("--chair_height_range", type=float, nargs=2, default=None, metavar=("MIN_M", "MAX_M"),
+                    help="uniform seat-top height at each training reset; requires chairs.json")
+parser.add_argument("--chair_distance_range", type=float, nargs=2, default=None, metavar=("MIN_M", "MAX_M"),
+                    help="uniform seat-to-leg surface gap at reference standing frame; requires chairs.json")
+parser.add_argument("--disable_pushes", action="store_true",
+                    help="disable scheduled random root velocity kicks; other domain randomization remains enabled")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
+add_tracking_args(parser)
+add_in_place_args(parser)
 args = parser.parse_args()
+if args.motor_torque_weight is None:
+    args.motor_torque_weight = .1 if args.getup_torque_curriculum else 0.
+if args.motor_torque_scope is None:
+    args.motor_torque_scope = 'full_body' if args.getup_torque_curriculum else 'linkage'
+if args.getup_torque_curriculum and (args.robot not in MOTOR_TORQUE_TASKS or
+        args.motor_torque_scope != 'full_body' or args.motor_torque_weight != .1):
+    parser.error('get-up curriculum requires an F1 linkage or motor PD task, full_body and initial motor_torque_weight 0.1')
 
 import torch
 import torch.nn as nn
@@ -138,7 +185,8 @@ from blinkmimic.buffer import ReplayBuffer
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import PHYSICS_DT, TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
-from blinkmimic.mdp import MDP, inv_dim, unflatten_state
+from blinkmimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
+from blinkmimic.motor_effort import motor_effort_reward, peak_power_reward, motor_torque_config, validate_motor_torque_config
 from blinkmimic.motion import CONTROL_DT, MotionLib
 import blinkmimic.networks as networks
 import blinkmimic.rotations as rotations
@@ -146,7 +194,7 @@ from blinkmimic.networks import Critic, Policy, WorldModel, check_pruned, policy
 from blinkmimic.mirror import Mirror
 from blinkmimic.objective import actor_objective
 from blinkmimic.mdp import flatten_state
-from blinkmimic.robot import get_robot
+from blinkmimic.robot import get_robot, without_pushes
 from blinkmimic.sensing import ObsPipeline
 
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -155,15 +203,97 @@ torch.manual_seed(args.seed)
 networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
 dev = "cuda:0"
 os.makedirs(args.log_dir, exist_ok=True)
-json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
-
 robot = get_robot(args.robot)
+if args.disable_pushes:
+    robot = without_pushes(robot)
+from blinkmimic.chairs import load_chairs, with_chairs, with_chair_height_range, with_chair_distance_range, with_chair_geometry
+FORWARD_TRACKING = robot.tracking_profile in ('forward_nominal_v1', 'forward_randomized_v1', 'forward_randomized_linkage_v1')
+if FORWARD_TRACKING:
+    if any((args.chair_height_range, args.chair_distance_range, args.chair_thickness_min,
+            args.motor_torque_weight, args.foot_landing_weight, args.in_place_motions,
+            args.ankle_chair_weight, args.seat_slide_weight)):
+        raise ValueError('Forward nominal control task excludes chair/motor/landing/in-place objectives')
+    args.contact_reward = 0.
+    args.ankle_chair_weight = args.seat_slide_weight = 0.
+    control = 'explicit PD + waist/ankle linkages' if robot.actuation is not None else 'implicit PD'
+    print(f'{robot.name}: motion patterns {robot.motion_glob}; {control}; '
+          'teacher rewards + self collision; existing Actor/history/goals retained', flush=True)
+robot = with_chairs(robot, None if FORWARD_TRACKING else load_chairs(args.motion_dir or robot.motion_dir))
+robot = with_chair_geometry(robot, args.chair_geometry)
+robot = with_chair_height_range(robot, args.chair_height_range)
+robot = with_chair_distance_range(robot, args.chair_distance_range)
+from blinkmimic.chairs import with_chair_thickness_min
+robot = with_chair_thickness_min(robot, args.chair_thickness_min)
+if args.getup_torque_curriculum and robot.chairs is not None:
+    raise ValueError('Get-up curriculum requires lying clips without chair supports')
+args.chairs = copy.deepcopy(robot.chairs)
+args.actuation = copy.deepcopy(robot.actuation)
+args.command_delay = copy.deepcopy(robot.command_delay)
+args.sensing = asdict(robot.sensing)
+args.domain_randomization = asdict(robot.dr)
+args.tracking_profile = robot.tracking_profile
+if args.ankle_chair_weight is None:
+    args.ankle_chair_weight = .5 if robot.chairs is not None else 0.
+if args.ankle_chair_weight > 0 and robot.chairs is None:
+    raise ValueError('--ankle_chair_weight requires chairs.json')
+if args.seat_slide_weight is None:
+    args.seat_slide_weight = .5 if robot.chairs is not None and robot.name.startswith('f1_') else 0.
+if args.seat_slide_weight > 0 and (robot.chairs is None or not robot.name.startswith('f1_')):
+    raise ValueError('--seat_slide_weight requires an F1 task with chairs.json')
+from blinkmimic.foot_landing import foot_landing_config, validate_foot_landing_resume
+from blinkmimic.getup_schedule import CLIPS, EXAM_VERSION, OBJECTIVE_VERSION, GetupSchedule, tracking_weight
+getup = GetupSchedule() if args.getup_torque_curriculum else None
+reward_cfg = RewardCfg(getup_torque_curriculum=getup is not None,
+                       getup_peak_power_weight=args.getup_peak_power_weight,
+                       getup_peak_power_threshold_w=args.getup_peak_power_threshold_w, **foot_landing_config(vars(args)),
+                       **motor_torque_config(vars(args)), ankle_chair_weight=args.ankle_chair_weight,
+                       seat_slide_weight=args.seat_slide_weight, in_place=in_place_config(vars(args)))
+effort_scale = reward_cfg.motor_effort_scale
+if (effort_scale > 0 or args.motor_torque_scope == 'full_body') and robot.name not in MOTOR_TORQUE_TASKS:
+    raise ValueError('--motor_torque_weight requires f1_25dof_linkage or f1_25dof_motor_pd')
 J = robot.num_joints
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+print(f'Loaded {len(motion.names)} reference motions ({motion.num_frames} frames) '
+      f'from {args.motion_dir or robot.motion_dir}', flush=True)
+if getup is not None:
+    if set(motion.names) != set(CLIPS):
+        raise ValueError(f'Get-up exam requires exactly {CLIPS}; found {motion.names}')
+    from pathlib import Path
+    motion_dir = Path(args.motion_dir or robot.motion_dir)
+    args.getup_protocol = dict(version=EXAM_VERSION, objective_version=OBJECTIVE_VERSION,
+                               peak_power_weight=args.getup_peak_power_weight,
+                               peak_power_threshold_w=args.getup_peak_power_threshold_w, seed=args.seed, references={
+        name: hashlib.sha256((motion_dir / (name + '.npz')).read_bytes()).hexdigest() for name in CLIPS})
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing)
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
+          cfg=reward_cfg, chair_slice=layout.slices.get("chair"))
+args.reward_config = asdict(mdp.cfg)
+if FORWARD_TRACKING:
+    from blinkmimic.f1.f1_constants import FORWARD_NOMINAL_ACTUATOR_PARAMS
+    args.implicit_pd = ({n: asdict(p) for n, p in FORWARD_NOMINAL_ACTUATOR_PARAMS.items()}
+                        if robot.actuation is None else None)
+    args.nominal_physics = asdict(make_sim(robot).mujoco)
+    reference_hashes = {}
+    for name in motion.names:
+        reference_file = os.path.join(args.motion_dir or robot.motion_dir, name + '.npz')
+        with open(reference_file, 'rb') as source:
+            reference_hashes[name] = hashlib.sha256(source.read()).hexdigest()
+    # Keep the historical single-reference checkpoint metadata compatible.
+    args.reference_source_sha256 = (next(iter(reference_hashes.values()))
+                                    if len(reference_hashes) == 1 else reference_hashes)
+    args.nominal_teacher = 'f1_tracking_forward_yaml_pd/2026-11-12_01-04-49_forward_yaml_nominal1000/model_999.pt'
+
+if mdp.in_place is not None:
+    for name in reward_cfg.in_place.motions:
+        i = motion.names.index(name)
+        center = mdp.in_place.centers[i]
+        sway = (motion.root_p[motion.clip_id == i, :2] - center).norm(dim=-1).max()
+        print(f'in-place reward: {name}, center xy={center.tolist()}, '
+              f'reference radius={float(sway):.4f} m, free radius={reward_cfg.in_place.radius:g} m; '
+              f'foot spacing target={reward_cfg.in_place.foot_spacing_target:g} m, '
+              f'std={reward_cfg.in_place.foot_spacing_std:g} m; observations unchanged', flush=True)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
@@ -174,7 +304,11 @@ networks.RunningNorm.no_sync = args.no_sync
 rotations.ELEMENTWISE = args.fused_rot
 
 wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay, hidden=widths(args.wm_hidden),
-                structured=args.wm_structured, dt=CONTROL_DT).to(dev)  # fmt: skip
+                structured=args.wm_structured, dt=CONTROL_DT, chair_slice=layout.slices.get("chair"),
+                foot_landing=args.foot_landing_weight > 0, self_collision=FORWARD_TRACKING,
+                motor_effort=effort_scale > 0, motor_effort_components=getup is not None,
+                unbounded_motor_effort=bool(args.waist_pitch_torque_weight or args.waist_roll_torque_weight),
+                ankle_chair=args.ankle_chair_weight > 0, seat_slide=args.seat_slide_weight > 0).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
             **policy_kwargs(vars(args), robot)).to(dev)
 critic = Critic(CRITIC_IN).to(dev)
@@ -223,7 +357,43 @@ if args.resume:
     # needs the full training state: last.pt. "pi" is the Polyak average with --pi_ema (what evaluation uses), so the
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
+    if ck.get('args', {}).get('tracking_profile') != args.tracking_profile:
+        raise ValueError('Resume tracking profile differs from checkpoint; start a new run')
+    if bool(ck['args'].get('getup_torque_curriculum')) != args.getup_torque_curriculum:
+        raise ValueError('Cannot resume across get-up curriculum modes; start a new run')
+    if getup is not None:
+        if ck['args'].get('getup_protocol') != args.getup_protocol:
+            raise ValueError('Get-up objective, power configuration, exam seed or clips changed; start a new run')
+        for key in ('domain_randomization', 'sensing', 'command_delay'):
+            if ck['args'].get(key) != getattr(args, key):
+                raise ValueError(f'Get-up exam {key} differs from checkpoint')
+        getup = GetupSchedule.restore(ck.get('getup_schedule'), ck['iteration'])
+        mdp.getup.set_level(getup.level)
+    if FORWARD_TRACKING:
+        for key in ('implicit_pd', 'nominal_physics', 'reference_source_sha256', 'reward_config', 'command_delay', 'domain_randomization', 'sensing'):
+            # JSON-like values need canonicalization because tuples become lists in metadata.
+            previous = ck.get('args', {}).get(key, vars(args)[key] if robot.name == 'f1_forward_nominal' and key in ('command_delay', 'sensing') else None)
+            if key == 'reward_config' and isinstance(previous, dict):
+                previous = {'getup_legacy_posture': False, 'getup_peak_power_weight': 1., 'getup_peak_power_threshold_w': 1000.,
+                            'getup_torque_curriculum': False, **motor_torque_config(previous), **previous}
+            if json.dumps(previous, sort_keys=True) != json.dumps(vars(args)[key], sort_keys=True):
+                raise ValueError(f'Resume nominal task {key} differs from checkpoint; start a new run')
+    validate_in_place_resume(ck.get('args', {}), reward_cfg.in_place)
+    validate_foot_landing_resume(ck.get('args', {}), reward_cfg)
+    validate_motor_torque_config(ck.get('args', {}), reward_cfg)
+    if ck.get('args', {}).get('ankle_chair_weight', 0.) != args.ankle_chair_weight:
+        raise ValueError('--resume ankle-chair reward differs from checkpoint; start a new run')
+    if ck.get('args', {}).get('seat_slide_weight', 0.) != args.seat_slide_weight:
+        raise ValueError('--resume seat-slide reward differs from checkpoint; start a new run')
+    saved_push_interval = ck.get('args', {}).get('domain_randomization', {}).get('push_interval_s', (1.0, 3.0))
+    current_push_interval = args.domain_randomization.get('push_interval_s')
+    if saved_push_interval != current_push_interval:
+        raise ValueError('--resume push randomization differs from checkpoint; start a new run')
+    if ck.get("args", {}).get("chairs") != args.chairs:
+        raise ValueError("--resume chair configuration differs from the checkpoint; start a new run")
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
+    from blinkmimic.f1_linkage.config import validate_resume_actuation
+    validate_resume_actuation(ck.get("args", {}), args.actuation)
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     load_opt_states(ck)
@@ -244,6 +414,19 @@ if args.resume:
     del ck
 
 
+# Only persist the new invocation after resume validation succeeds; rejected
+# objective/config changes must not overwrite a previous run's metadata.
+from blinkmimic.physics_guard import VALIDITY_LIMITS
+args.physics_guard = dict(VALIDITY_LIMITS) if robot.actuation is not None else None
+args.joint_position_limits = {name: [float(kin.q_lo[i]), float(kin.q_hi[i])] for i, name in enumerate(robot.joint_names)}
+with open(robot.mjcf_path, 'rb') as model_file:
+    args.model_source_sha256 = hashlib.sha256(model_file.read()).hexdigest()
+with open(os.path.join(args.log_dir, 'args.json'), 'w') as args_file:
+    json.dump(vars(args), args_file, indent=2)
+tracker = SwanLabTracker(args.log_dir, vars(args), project=args.swanlab_project,
+                        workspace=args.swanlab_workspace, mode=args.swanlab_mode, name=args.swanlab_name)
+
+
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
 ERR_FLOOR = torch.cat((torch.full((3,), 3e-3), torch.full((3,), 5e-3), torch.full((3,), 2e-2), torch.full((3,), 5e-2),
                        torch.full((J,), 3e-3), torch.full((J,), 5e-2))).to(dev)  # fmt: skip
@@ -258,9 +441,9 @@ def _wm_rollout(s, a, a_prev, xi):
     return tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))  # (B, k, ...)
 
 
-FEET = [robot.tracked_bodies.index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")] if robot.name == "g1" else []
-mdp.feet = FEET
-assert args.contact_reward == 0 or FEET, "--contact_reward needs foot bodies (g1)"
+FEET = [robot.tracked_bodies.index(b) for b in robot.foot_bodies]
+mdp.feet = torch.tensor(FEET, dtype=torch.long, device=dev)  # no index copy during CUDA graph capture
+assert args.contact_reward == 0 or FEET, "--contact_reward needs tracked foot bodies in RobotSpec"
 if args.ref_contact_fix:
     motion.set_ref_contact(FEET)
 
@@ -294,8 +477,29 @@ def _imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st):
     return S1, a, o_hist, f1, motion.goal(f1, K), st
 
 
-def _reward_term(S, f, a, a_prev):
-    return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f)
+def _reward_term(S, f, a, a_prev, previous_S=None):
+    return (mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward, previous_S=previous_S),
+            mdp.soft_termination(S, f, previous_S=previous_S))
+
+
+def _motor_effort_prediction(S, a, a_prev, xi_n):
+    return wm.motor_effort(S, a, a_prev, xi_n)
+
+
+def _seat_slide_prediction(S, a, a_prev, xi_n):
+    return wm.seat_slide(S, a, a_prev, xi_n)
+
+
+def _self_collision_prediction(S, a, a_prev, xi_n):
+    return wm.self_collision(S, a, a_prev, xi_n)
+
+
+def _foot_landing_prediction(S, a, a_prev, xi_n):
+    return wm.foot_landing(S, a, a_prev, xi_n)
+
+
+def _ankle_chair_prediction(S, a, a_prev, xi_n):
+    return wm.ankle_chair(S, a, a_prev, xi_n)
 
 
 def _gae_targets(V, rews, dones):
@@ -325,6 +529,16 @@ wm_err = torch.compile(_wm_err)
 imag_step = torch.compile(_imag_step)
 imag_step_sensed = torch.compile(_imag_step_sensed)
 reward_term = torch.compile(_reward_term)
+motor_effort_prediction = torch.compile(_motor_effort_prediction) if effort_scale > 0 else None
+ankle_chair_prediction = torch.compile(_ankle_chair_prediction) if args.ankle_chair_weight > 0 else None
+seat_slide_prediction = torch.compile(_seat_slide_prediction) if args.seat_slide_weight > 0 else None
+foot_landing_prediction = torch.compile(_foot_landing_prediction) if args.foot_landing_weight > 0 else None
+self_collision_prediction = torch.compile(_self_collision_prediction) if FORWARD_TRACKING else None
+SELF_COLLISION_MSE = torch.zeros((), device=dev)
+FOOT_LANDING_MSE = torch.zeros((), device=dev)
+SEAT_SLIDE_MSE = torch.zeros((), device=dev)
+ANKLE_CHAIR_MSE = torch.zeros((), device=dev)
+EFFORT_MSE = torch.zeros((), device=dev)
 critic_input_c = torch.compile(_critic_input)
 wm_norm_data_c = torch.compile(_wm_norm_data)
 gae_targets_c = torch.compile(_gae_targets)
@@ -361,6 +575,36 @@ def wm_update():
         w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
     S_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
     loss, e_last = wm_err(S_hat, w["s1"], w["mask"])
+    if self_collision_prediction is not None:
+        cost = self_collision_prediction(unflatten_state(w['s']), w['a'], w['a_prev'], normalize_xi(w['xi']))
+        sse = ((cost - w['self_collision']).square() * w['mask']).sum()
+        loss = loss + sse / w['s'].shape[0]
+        SELF_COLLISION_MSE.copy_(sse.detach() / w['mask'].sum().clamp_min(1))
+    if foot_landing_prediction is not None:
+        cost = foot_landing_prediction(unflatten_state(w['s']), w['a'], w['a_prev'], normalize_xi(w['xi']))
+        sse = ((cost - w['foot_landing']).square() * w['mask']).sum()
+        loss = loss + sse / w['s'].shape[0]
+        FOOT_LANDING_MSE.copy_(sse.detach() / w['mask'].sum().clamp_min(1))
+    if seat_slide_prediction is not None:
+        cost = seat_slide_prediction(unflatten_state(w['s']), w['a'], w['a_prev'], normalize_xi(w['xi']))
+        sse = ((cost - w['seat_slide']).square() * w['mask']).sum()
+        loss = loss + sse / w['s'].shape[0]
+        SEAT_SLIDE_MSE.copy_(sse.detach() / w['mask'].sum().clamp_min(1))
+    if ankle_chair_prediction is not None:
+        count = ankle_chair_prediction(unflatten_state(w['s']), w['a'], w['a_prev'], normalize_xi(w['xi']))
+        sse = ((count - w['ankle_chair']).square() * w['mask']).sum()
+        loss = loss + sse / w['s'].shape[0]
+        ANKLE_CHAIR_MSE.copy_(sse.detach() / w['mask'].sum().clamp_min(1))
+    if motor_effort_prediction is not None:
+        effort = motor_effort_prediction(unflatten_state(w['s']), w['a'], w['a_prev'], normalize_xi(w['xi']))
+        # Teacher-forced transition supervision, including the terminal step.
+        errors = (effort - w['motor_effort']).square()
+        if getup is not None:
+            errors = errors.mean(-1)  # one loss per transition for the physical measurements
+        effort_sse = (errors * w['mask']).sum()
+        effort_loss = effort_sse / w['s'].shape[0]
+        loss = loss + effort_loss
+        EFFORT_MSE.copy_(effort_sse.detach() / w['mask'].sum().clamp_min(1))
     opt_wm.zero_grad(set_to_none=True)
     loss.backward()
     nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
@@ -406,13 +650,16 @@ class Graphed:
 
     def __init__(self, fn, ready, warmup: int = 3):
         self.fn, self.ready, self.warmup, self.calls, self.graph, self.out = fn, ready, warmup, 0, None, None
+        # The caching allocator reuses activation blocks on the same stream.
+        # Fresh warmup streams retain a separate peak-sized cache per call.
+        self.stream = torch.cuda.Stream()
 
     def __call__(self):
         if self.graph is None and not self.ready():
             return self.fn()
         self.calls += 1
         if self.calls <= self.warmup:
-            side = torch.cuda.Stream()
+            side = self.stream
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
                 out = self.fn()
@@ -423,7 +670,7 @@ class Graphed:
             torch.cuda.empty_cache()  # return the eager phase's cached blocks before the graph takes its own pool
             t0 = time.time()
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph):
+            with torch.cuda.graph(self.graph, stream=self.stream):
                 self.out = self.fn()
             torch.cuda.synchronize()
             print(f"cuda_graph: captured {self.fn.__name__} in {time.time() - t0:.1f} s, "
@@ -450,7 +697,10 @@ def policy_update():
     g = g0
     S0 = S
     Ss, As, Aps, Fs, Gs = [], [], [], [], []
+    effort_states = []
     for t in range(HZ):
+        if any(p is not None for p in (motor_effort_prediction, ankle_chair_prediction, seat_slide_prediction, foot_landing_prediction, self_collision_prediction)):
+            effort_states.append(S)  # cost belongs to (S_t, a_t), not S_{t+1}
         Aps.append(a_prev)
         if pipe.stateful:
             S, a_prev, o_hist, f, g, st = imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st)
@@ -460,7 +710,32 @@ def policy_update():
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
     f_all = flat(Fs)
-    r, d = reward_term(S_all, f_all, flat(As), flat(Aps))
+    previous_all = tuple(flat([St[i] for St in effort_states]) for i in range(6)) if FORWARD_TRACKING else None
+    r, d = reward_term(S_all, f_all, flat(As), flat(Aps), previous_all)
+    if any(p is not None for p in (motor_effort_prediction, ankle_chair_prediction, seat_slide_prediction, foot_landing_prediction, self_collision_prediction)):
+        S_pre = tuple(flat([St[i] for St in effort_states]) for i in range(6))
+        xi_all = xi_n.unsqueeze(0).expand(HZ, -1, -1).flatten(0, 1)
+    if self_collision_prediction is not None:
+        from blinkmimic.forward_tracking import collision_reward
+        r = r + collision_reward(self_collision_prediction(S_pre, flat(As), flat(Aps), xi_all))
+    if foot_landing_prediction is not None:
+        from blinkmimic.foot_landing import foot_landing_reward
+        cost = foot_landing_prediction(S_pre, flat(As), flat(Aps), xi_all)
+        r = r + foot_landing_reward(cost, args.foot_landing_weight)
+    if ankle_chair_prediction is not None:
+        from blinkmimic.chair_contact import ankle_chair_reward
+        count = ankle_chair_prediction(S_pre, flat(As), flat(Aps), xi_all)
+        r = r + ankle_chair_reward(count, args.ankle_chair_weight)
+    if seat_slide_prediction is not None:
+        from blinkmimic.chair_contact import seat_slide_reward
+        cost = seat_slide_prediction(S_pre, flat(As), flat(Aps), xi_all)
+        r = r + seat_slide_reward(cost, args.seat_slide_weight)
+    if motor_effort_prediction is not None:
+        effort = motor_effort_prediction(S_pre, flat(As), flat(Aps), xi_all)
+        if getup is not None:
+            r = r + peak_power_reward(effort[..., 4], reward_cfg)
+            effort = effort[..., :4]
+        r = r + motor_effort_reward(effort, mdp.getup.weights if getup is not None else effort_scale)
     r, d = r.view(HZ, B), d.view(HZ, B)
     v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, f, xi_n, g))
     # --cuda_graph: survival products as a loop (cumprod's backward reads the host)
@@ -524,7 +799,7 @@ def policy_update():
             v_loss.backward()
             nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
             opt_v.step()
-    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
+    return loss.detach(), v_loss.detach(), (r_sum / HZ / mdp.max_step_reward).mean(), gn.detach(), c.mean().detach()
 
 
 # ------------------------------------------------------------------------------------------------
@@ -537,7 +812,11 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
-                      mdp.obs_dim if pipe.stateful else None, pipe.state_dim if pipe.stateful else None)  # fmt: skip
+                      mdp.obs_dim if pipe.stateful else None, pipe.state_dim if pipe.stateful else None,
+                      validity=env.physics_guard is not None,
+                      motor_effort=effort_scale > 0, motor_effort_components=getup is not None,
+                      ankle_chair=args.ankle_chair_weight > 0,
+                      seat_slide=args.seat_slide_weight > 0, foot_landing=args.foot_landing_weight > 0, self_collision=FORWARD_TRACKING)  # fmt: skip
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 
 
@@ -560,14 +839,32 @@ def _collect_core():
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
     wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(S0, S1, out["a"], out["a_prev"], out["xi"])
-    wm.in_norm.update(wm_in)
-    wm.out_norm.update(wm_out)
-    wm.inc_norm.update(wm_inc)
+    wm.in_norm.update(wm_in, mask=out.get("valid"))
+    wm.out_norm.update(wm_out, mask=out.get("valid"))
+    wm.inc_norm.update(wm_inc, mask=out.get("valid"))
     oh.copy_(oh_new)
     # the simulator wrapper rebinds these per step: copy them back into the static tensors the graph reads
     CG["f"].copy_(env.f), CG["ep_step"].copy_(env.ep_step), CG["a_prev"].copy_(env.a_prev)
     env.f, env.ep_step, env.a_prev = CG["f"], CG["ep_step"], CG["a_prev"]
-    core = {"done": out["done"], "term": out["term"], "f": out["f"], "r_mean": out["r"].mean() / 0.1}
+    core = {"done": out["done"], "term": out["term"], "f": out["f"], "r_mean": out["r"].mean() / mdp.max_step_reward}
+    if mdp.in_place is not None:
+        core.update(in_place_sums(out['terms'], out.get('valid')))
+    if effort_scale > 0:
+        core['motor_effort'] = out['terms']['motor_effort'].mean()
+    if getup is not None:
+        core['peak_power_kw'] = out['terms']['peak_power_kw'].mean()
+    if args.ankle_chair_weight > 0:
+        core['ankle_chair'] = out['ankle_chair'].mean()
+    if args.seat_slide_weight > 0:
+        core['seat_slide'] = out['seat_slide'].mean()
+    if FORWARD_TRACKING:
+        core['self_collision'] = out['self_collision'].mean()
+    if args.foot_landing_weight > 0:
+        core['foot_landing'] = out['foot_landing'].mean()
+        core['foot_landing_events'] = out['terms']['foot_landing_events'].sum()
+        core['foot_landing_speed2_sum'] = out['terms']['foot_landing_speed2_sum'].sum()
+    if env.physics_guard is not None:
+        core["physics_failure"] = out["physics_failure"].float().mean()
     if args.reset_masked:  # the episode ends in the graph too (reset_masked writes f, ep_step, a_prev in place)
         out = env.step_tail_masked(out)
         n = out["n_done"]
@@ -627,6 +924,24 @@ def collect(n_steps: int, stats: dict):
             core = collect_graphed_step()
             sim_steps += args.num_envs
             stats["r"].append(core["r_mean"].clone())
+            if mdp.in_place is not None:
+                for key in IN_PLACE_SUMS:
+                    stats[key].append(core[key].clone())
+            if effort_scale > 0:
+                stats['motor_effort'].append(core['motor_effort'].clone())
+            if getup is not None:
+                stats['peak_power_kw'].append(core['peak_power_kw'].clone())
+            if args.ankle_chair_weight > 0:
+                stats['ankle_chair'].append(core['ankle_chair'].clone())
+            if args.seat_slide_weight > 0:
+                stats['seat_slide'].append(core['seat_slide'].clone())
+            if FORWARD_TRACKING:
+                stats['self_collision'].append(core['self_collision'].clone())
+            if args.foot_landing_weight > 0:
+                for key in ('foot_landing', 'foot_landing_events', 'foot_landing_speed2_sum'):
+                    stats[key].append(core[key].clone())
+            if env.physics_guard is not None:
+                stats["physics_failure"].append(core["physics_failure"].clone())
             if args.reset_masked:  # every step appends; steps without an ended episode carry NaN means (skipped in the log)
                 for k_s, k_c in (("ep_len", "ep_len"), ("ep_ret", "ep_ret"), ("term", "term_sum"), ("done", "done_sum")):
                     stats[k_s].append(core[k_c].clone())
@@ -651,11 +966,30 @@ def collect(n_steps: int, stats: dict):
         buffer.add(out)
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
         wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(S0, S1, out["a"], out["a_prev"], out["xi"])
-        wm.in_norm.update(wm_in)
-        wm.out_norm.update(wm_out)
-        wm.inc_norm.update(wm_inc)
+        wm.in_norm.update(wm_in, mask=out.get("valid"))
+        wm.out_norm.update(wm_out, mask=out.get("valid"))
+        wm.inc_norm.update(wm_inc, mask=out.get("valid"))
         sim_steps += args.num_envs
-        stats["r"].append(out["r"].mean() / 0.1)
+        stats["r"].append(out["r"].mean() / mdp.max_step_reward)
+        if mdp.in_place is not None:
+            for key, value in in_place_sums(out['terms'], out.get('valid')).items():
+                stats[key].append(value)
+        if effort_scale > 0:
+            stats['motor_effort'].append(out['terms']['motor_effort'].mean())
+        if getup is not None:
+            stats['peak_power_kw'].append(out['terms']['peak_power_kw'].mean())
+        if args.ankle_chair_weight > 0:
+            stats['ankle_chair'].append(out['ankle_chair'].mean())
+        if args.seat_slide_weight > 0:
+            stats['seat_slide'].append(out['seat_slide'].mean())
+        if FORWARD_TRACKING:
+            stats['self_collision'].append(out['self_collision'].mean())
+        if args.foot_landing_weight > 0:
+            stats['foot_landing'].append(out['foot_landing'].mean())
+            stats['foot_landing_events'].append(out['terms']['foot_landing_events'].sum())
+            stats['foot_landing_speed2_sum'].append(out['terms']['foot_landing_speed2_sum'].sum())
+        if env.physics_guard is not None:
+            stats["physics_failure"].append(out["physics_failure"].float().mean())
         if "ep_len" in out:
             stats["ep_len"].append(out["ep_len"].mean())
             stats["ep_ret"].append(out["ep_ret_norm"].mean())
@@ -666,8 +1000,8 @@ if GRAPH:
     assert not args.reset_masked or args.collect_graph, "--reset_masked needs --collect_graph"
     if args.reset_masked:
         env.use_static_focus()
-    assert not args.collect_graph or (args.graph_early and not env.push_enabled and not pipe.stateful), \
-        "--collect_graph: needs --graph_early; no pushes, sensing state"
+    assert not args.collect_graph or (args.graph_early and not pipe.stateful), \
+        "--collect_graph: needs --graph_early; no sensing state"
     buffer.use_device_ptr(device_size=args.graph_early)
     # captured sampling has static bounds (buffer.size): capture once the buffer is full (--graph_early: device-side
     # bounds, capture at once)
@@ -859,17 +1193,50 @@ def eprobe_finish(it, lead, t0, fail_f):
     fl = sorted({(m.names[int(m.clip_id[f])].replace("_subject", "_s"), int(f - m.clip_start[m.clip_id[f]])) for f in fail_f[fail_f >= 0].tolist()})
     lag = f" | applied at it {ITER_NOW[0]}" if args.eprobe_async else ""
     print(f"--eprobe it {it}: lead {lead} | {nf}/{P} failures {fl[:8]} | {time.time() - t0:.1f} s{lag}", flush=True)
+    tracker.log(probe_metrics(nf, P, lead, it), step=ITER_NOW[0] if args.eprobe_async else it)
 
 
 stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
+if FORWARD_TRACKING:
+    stats['self_collision'] = []
+if mdp.in_place is not None:
+    stats.update({key: [] for key in IN_PLACE_SUMS})
+if effort_scale > 0:
+    stats['motor_effort'] = []
+if getup is not None:
+    stats['peak_power_kw'] = []
+if args.ankle_chair_weight > 0:
+    stats['ankle_chair'] = []
+if args.seat_slide_weight > 0:
+    stats['seat_slide'] = []
+if args.foot_landing_weight > 0:
+    stats.update({key: [] for key in ('foot_landing', 'foot_landing_events', 'foot_landing_speed2_sum')})
+if env.physics_guard is not None:
+    stats["physics_failure"] = []
 collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
+linkage_diagnostics = env.motor_pd if env.motor_pd is not None else env.linkage_controller
+LINKAGE_METRICS = tuple(linkage_diagnostics.metrics()) if linkage_diagnostics is not None else ()
 log_path = os.path.join(args.log_dir, "train_log.csv")
 log_f = open(log_path, "a")
-if start_it == 0:
+if log_f.tell() == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
-                ",pi_lr,pi_mult,nonfinite\n")  # fmt: skip
+                ",pi_lr,pi_mult,nonfinite" + "".join(",linkage_" + k for k in LINKAGE_METRICS)
+                + (',self_collision_count,self_collision_mse' if FORWARD_TRACKING else '')
+                + (',motor_effort,motor_effort_mse' if effort_scale > 0 else '')
+                + (',motor_torque_weight,getup_tracking_weight,mean_step_peak_power_kw' if getup is not None else '')
+                + (',ankle_chair_count,ankle_chair_mse' if args.ankle_chair_weight > 0 else '')
+                + (',seat_slide_cost,seat_slide_mse' if args.seat_slide_weight > 0 else '')
+                + (',foot_landing_cost,foot_landing_reward,foot_landing_events,foot_landing_speed_rms,foot_landing_mse'
+                   if args.foot_landing_weight > 0 else '')
+                + (',physics_failure_rate' if env.physics_guard is not None else '')
+                + (',' + ','.join(IN_PLACE_LOG_COLUMNS) if mdp.in_place is not None else '') + "\n")  # fmt: skip
     log_f.flush()
-LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
+LOG_HEADER = open(log_path).readline()
+LOG_COLUMNS = LOG_HEADER.strip().split(',')
+if LINKAGE_METRICS and not all("linkage_" + k in LOG_HEADER.strip().split(",") for k in LINKAGE_METRICS):
+    raise ValueError("linkage training log is missing diagnostic columns; use a new --log_dir")
+LOG_EXTRA = "pi_lr" in LOG_HEADER  # lr = base LR; pi_lr = policy LR (x pi_mult)
+LOG_PHYSICS = "physics_failure_rate" in LOG_HEADER.strip().split(",")
 # --ckpt_light: one background writer; a failed write is re-raised in the training loop (or at the end), at most 2 queued
 CKPT_POOL, CKPT_PENDING = (ThreadPoolExecutor(max_workers=1) if args.ckpt_light else None), []
 
@@ -947,7 +1314,39 @@ for it in range(start_it, args.iterations):
         row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
                mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean_nn(stats["ep_len"]), mean_nn(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
         extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
-        log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
+        diagnostics = []
+        if LINKAGE_METRICS:
+            measured = linkage_diagnostics.metrics()
+            diagnostics = [float(measured[k]) for k in LINKAGE_METRICS]
+            linkage_diagnostics.clear_metrics()
+        if FORWARD_TRACKING:
+            diagnostics.extend([mean(stats['self_collision']),float(SELF_COLLISION_MSE)])
+        if effort_scale > 0:
+            diagnostics.extend([mean(stats['motor_effort']), float(EFFORT_MSE)])
+        if getup is not None:
+            diagnostics.extend([getup.weight, tracking_weight(getup.level), mean(stats['peak_power_kw'])])
+        if args.ankle_chair_weight > 0:
+            diagnostics.extend([mean(stats['ankle_chair']), float(ANKLE_CHAIR_MSE)])
+        if args.seat_slide_weight > 0:
+            diagnostics.extend([mean(stats['seat_slide']), float(SEAT_SLIDE_MSE)])
+        if args.foot_landing_weight > 0:
+            landing_events = sum(float(x) for x in stats['foot_landing_events'])
+            landing_v2 = sum(float(x) for x in stats['foot_landing_speed2_sum'])
+            landing_rms = math.sqrt(landing_v2 / landing_events) if landing_events else float('nan')
+            landing_cost = mean(stats['foot_landing'])
+            diagnostics.extend([landing_cost, -CONTROL_DT * args.foot_landing_weight * landing_cost,
+                                landing_events, landing_rms, float(FOOT_LANDING_MSE)])
+        if LOG_PHYSICS:
+            diagnostics.append(mean(stats["physics_failure"]))
+        in_place_values = None
+        if mdp.in_place is not None:
+            sums = [sum(float(x) for x in stats[key]) for key in IN_PLACE_SUMS]
+            count = sums[0]
+            in_place_values = [count] + [x / count if count else float('nan') for x in sums[1:]]
+            diagnostics.extend(in_place_values)
+        log_values = row + extra + diagnostics
+        log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in log_values) + "\n")
+        tracker.log(dict(zip(LOG_COLUMNS, log_values)), step=it + 1)
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
             DECAY_AT[0] = it + 1
@@ -956,24 +1355,62 @@ for it in range(start_it, args.iterations):
         log_f.flush()
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
+        if effort_scale > 0:
+            print(f"  motor_effort {mean(stats['motor_effort']):.5f} | cost prediction MSE {float(EFFORT_MSE):.6f}", flush=True)
+        if args.ankle_chair_weight > 0:
+            print(f"  ankle_chair_count {mean(stats['ankle_chair']):.5f} | cost prediction MSE {float(ANKLE_CHAIR_MSE):.6f}", flush=True)
+        if args.seat_slide_weight > 0:
+            print(f"  seat_slide_cost {mean(stats['seat_slide']):.5f} | cost prediction MSE {float(SEAT_SLIDE_MSE):.6f}", flush=True)
+        if args.foot_landing_weight > 0:
+            print(f'  foot_landing_cost {landing_cost:.5f} | touchdowns {landing_events:.0f} '
+                  f'| pre-impact speed RMS {landing_rms:.4f} m/s | cost prediction MSE {float(FOOT_LANDING_MSE):.6f}', flush=True)
+        if env.physics_guard is not None:
+            print(f"  physics_failure_rate {mean(stats['physics_failure']):.8f}", flush=True)
+        if in_place_values is not None:
+            n, distance, outside, penalty, spacing, spacing_error, spacing_reward = in_place_values
+            print(f'  in_place samples {n:.0f} | distance {distance:.4f} m | outside {outside:.3f} '
+                  f'| position_penalty {penalty:.5f} | foot_spacing {spacing:.4f} m '
+                  f'| spacing_error {spacing_error:.4f} m | spacing_reward {spacing_reward:.5f}', flush=True)
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}
+    examined = getup is not None and getup.due(it + 1)
+    if examined:
+        from blinkmimic.getup_exam import run_exam
+        # No training updates while testing the deployable policy. Finish outstanding
+        # side-stream work before touching the shared device-side reward coefficients.
+        torch.cuda.synchronize()
+        results = run_exam(robot, motion, mdp, pi_avg.module if pi_avg is not None else pi,
+                           Hh, K, dev, args.seed)
+        previous_weight, previous_tracking = getup.weight, tracking_weight(getup.level)
+        promoted = getup.finish(it + 1, results)
+        mdp.getup.set_level(getup.level)
+        report = dict(iteration=it + 1, exam_version=EXAM_VERSION, seed=args.seed, trained_weight=previous_weight, trained_tracking_weight=previous_tracking,
+                      next_tracking_weight=tracking_weight(getup.level), **getup.snapshot())
+        with open(os.path.join(args.log_dir, 'getup_exams.jsonl'), 'a') as exam_log:
+            exam_log.write(json.dumps(report, allow_nan=False) + '\n')
+        print(f'Get-up exam {it + 1}: {results}; weight {previous_weight:g} -> {getup.weight:g}; tracking {previous_tracking:.0%} -> {tracking_weight(getup.level):.0%}', flush=True)
+        metrics = {'getup/next_weight': getup.weight, 'getup/tracking_weight': tracking_weight(getup.level), 'getup/promoted': int(promoted)}
+        for clip, counts in results.items():
+            for key in ('attempts', 'survived', 'stood'):
+                metrics[f'getup/{clip}/{key}'] = counts[key]
+        tracker.log(metrics, step=it + 1)
     wall = time.time() - t_start
     out_of_time = args.max_hours is not None and wall >= args.max_hours * 3600
     timed = args.ckpt_minutes > 0 and wall >= next_ckpt_s
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
     final_ck = it + 1 == args.iterations or out_of_time
-    if args.ckpt_light and not final_ck and ((it + 1) % args.ckpt_every == 0 or timed):
+    curriculum_ck = {'getup_schedule': getup.snapshot()} if getup is not None else {}
+    if args.ckpt_light and not examined and not final_ck and ((it + 1) % args.ckpt_every == 0 or timed):
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict()
-        small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
+        small = {**curriculum_ck, "pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
                  "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         ckpt_wait()
         CKPT_PENDING.append(CKPT_POOL.submit(_save_atomic, small, path))
-    elif (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or timed or out_of_time:
-        ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
+    elif examined or (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or timed or out_of_time:
+        ck = {**curriculum_ck, "wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
               "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
               "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
               "pi_avg": pi_avg.state_dict() if pi_avg is not None else None,
@@ -986,6 +1423,7 @@ for it in range(start_it, args.iterations):
         torch.save(ck, last + ".tmp")
         os.replace(last + ".tmp", last)
         small = {k: ck[k] for k in ("pi", "pi_live", "wm", "iteration", "wall_time", "sim_steps", "args", "saved_at")}
+        small.update(curriculum_ck)
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         torch.save(small, path + ".tmp")
         os.replace(path + ".tmp", path)
@@ -995,3 +1433,4 @@ for it in range(start_it, args.iterations):
 if CKPT_POOL is not None:  # every background checkpoint written (a failed write raises here: non-zero exit)
     ckpt_wait(drain=True)
     CKPT_POOL.shutdown()
+tracker.finish()

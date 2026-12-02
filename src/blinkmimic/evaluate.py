@@ -21,7 +21,7 @@ import sys
 import time
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--robot", type=str, default="g1", help="robot package under blinkmimic/ (g1)")
+parser.add_argument("--robot", type=str, default=None, help="default: checkpoint or run robot")
 parser.add_argument("--run_dir", type=str, required=True)
 parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
@@ -45,7 +45,7 @@ import blinkmimic.networks as networks
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
-from blinkmimic.mdp import MAX_STEP_REWARD, MDP
+from blinkmimic.mdp import MAX_STEP_REWARD, MDP, RewardCfg
 from blinkmimic.motion import MotionLib
 from blinkmimic.networks import Policy, policy_kwargs
 from blinkmimic.robot import RobotSpec, get_robot
@@ -77,13 +77,27 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.manual_seed(args.seed)
 dev = "cuda:0"
-robot = get_robot(args.robot)
+from blinkmimic.chairs import with_chairs
+saved_args = (torch.load(args.ckpt, map_location="cpu", weights_only=False)["args"] if args.ckpt
+              else json.load(open(os.path.join(args.run_dir, "args.json"))))
+robot = with_chairs(get_robot(args.robot or saved_args.get("robot", "g1")), saved_args.get("chairs"))
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+motion = MotionLib.from_dir(args.motion_dir or saved_args.get("motion_dir") or robot.motion_dir, robot, kin, dev)
+layout = XiLayout(robot, dev)
+from blinkmimic.getup_schedule import restore_eval_weight, saved_objective
+from blinkmimic.motor_effort import motor_torque_config, validate_motor_torque_config
+from blinkmimic.in_place import in_place_config, validate_in_place_resume
+from blinkmimic.foot_landing import foot_landing_config, validate_foot_landing_resume
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
+          cfg=RewardCfg(**saved_objective(saved_args), getup_torque_curriculum=saved_args.get('getup_torque_curriculum', False),
+                        **foot_landing_config(saved_args), **motor_torque_config(saved_args),
+                        ankle_chair_weight=saved_args.get('ankle_chair_weight', 0.0),
+                        seat_slide_weight=saved_args.get('seat_slide_weight', 0.0),
+                        in_place=in_place_config(saved_args)),
+          chair_slice=layout.slices.get("chair"))
 C = len(motion.names)
 N = C * args.repeats
 clip_of = torch.arange(N, device=dev) % C
@@ -91,7 +105,18 @@ clip_of = torch.arange(N, device=dev) % C
 
 @torch.no_grad()
 def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
+    restore_eval_weight(mdp, ck)
     a_ = ck["args"]
+    if (a_.get('robot') == 'f1_25dof_motor_pd' or robot.name == 'f1_25dof_motor_pd'):
+        from .f1_linkage.config import validate_motor_pd_snapshot
+        validate_motor_pd_snapshot(a_, robot.actuation)
+    validate_in_place_resume(a_, mdp.cfg.in_place)
+    validate_foot_landing_resume(a_, mdp.cfg)
+    if a_.get("chairs") != robot.chairs:
+        raise ValueError("Evaluation chair configuration differs from checkpoint snapshot")
+    validate_motor_torque_config(a_, mdp.cfg)
+    if a_.get('seat_slide_weight', 0.0) != mdp.cfg.seat_slide_weight:
+        raise ValueError('Evaluation seat-slide reward differs from checkpoint snapshot')
     K, Hh = a_["goal_frames"], a_["hist"]
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
     widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
@@ -108,6 +133,11 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     steps = torch.zeros(N, device=dev)
     hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
+    closed_record = record is not None and robot.name == 'f1_25dof_motor_pd'
+    if closed_record:
+        from .f1_motor_pd.playback import recording_qpos_addresses
+        packed_qadr = torch.as_tensor(recording_qpos_addresses(env.sim.mj_model), device=dev)
+        traj['mechanism_qpos'] = []
     while not bool(env.done_eval.all()):
         S = env.state()
         o = env.observe()
@@ -117,6 +147,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         if record:
             from blinkmimic.rotations import mat_to_quat
 
+            if closed_record:
+                traj['mechanism_qpos'].append(env.sim.data.qpos[:, packed_qadr].cpu())
             traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
             traj["q"].append(S[4].cpu()), traj["f"].append(env.f.cpu()), traj["alive"].append(alive.cpu())
         out = env.step(a)
@@ -124,12 +156,12 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         steps += alive.float()
         env.f = torch.minimum(env.f, clip_end - 1)  # finished clips keep stepping; keep f+1 in range
     clip_len = motion.clip_len[clip_of]
-    norm = ret / ((clip_len - 1).float() * MAX_STEP_REWARD)
+    norm = ret / ((clip_len - 1).float() * mdp.max_step_reward)
     norm_c = norm.view(args.repeats, C).mean(0)
     fail_c = env.failed_eval.view(args.repeats, C).float().mean(0)
     res = {
         "norm_return": norm.mean().item(),
-        "norm_return_framew": (ret.sum() / ((clip_len - 1).sum() * MAX_STEP_REWARD)).item(),
+        "norm_return_framew": (ret.sum() / ((clip_len - 1).sum() * mdp.max_step_reward)).item(),
         "n_failed": int(env.failed_eval.sum().item()),
         "fail_rate": env.failed_eval.float().mean().item(),
         "failed": [motion.names[i] for i in (fail_c > 0).nonzero().flatten().tolist()],
@@ -137,7 +169,12 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         "per_clip_fail_rate": {motion.names[i]: round(fail_c[i].item(), 3) for i in range(C) if fail_c[i] > 0},
     }
     if record:
-        np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
+        scene_data = {'robot_name': robot.name}
+        if robot.chairs is not None:
+            from blinkmimic.chairs import chair_pose
+            scene_data["chair_poses"] = chair_pose(env.xi[:, env.layout.slices["chair"]]).cpu().numpy()
+            scene_data['chair_half_sizes'] = (env.xi[:, env.layout.slices['chair']][:, 5:8] / 2).cpu().numpy()
+        np.savez_compressed(record, **scene_data, chairs_json=json.dumps(robot.chairs), names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
                             clip_start=motion.clip_start.cpu().numpy(), clip_len=motion.clip_len.cpu().numpy())  # fmt: skip
     return res

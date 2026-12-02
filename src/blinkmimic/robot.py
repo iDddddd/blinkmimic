@@ -10,6 +10,7 @@ import importlib
 import re
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from typing import Callable
 
 import numpy as np
@@ -40,15 +41,31 @@ class RobotSpec:
     com_range: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
     robot_cfg: Callable[[], EntityCfg]
     motion_dir: str
-    motion_glob: str
+    motion_glob: str | tuple[str, ...]
     load_motion: Callable[[str], MotionArrays]
     dr: DomainRandCfg = field(default_factory=DomainRandCfg)
     """Simulator randomization (default: the paper's G1 setup)."""
     sensing: SensingCfg = field(default_factory=SensingCfg)
     """How the policy observation is sensed (default: true state plus Table A.1 noise)."""
+    foot_bodies: tuple[str, ...] = ()
+    """Tracked foot bodies used by the optional contact-matching reward."""
+    contact_z: float = 0.045
+    """Foot-body origin height (m) for the smooth training contact indicator."""
+    mirror_signs: dict[str, float] = field(default_factory=dict)
+    """Joint mirror-sign overrides where axis directions differ from roll/yaw naming conventions."""
     njmax: int = 500
     nconmax: int = 128
     """MuJoCo-Warp constraint / contact capacity per world."""
+
+    actuation: dict | None = None
+    """Resolved explicit controller configuration; None keeps built-in actuator behavior."""
+    command_delay: dict | None = None
+    """Optional grouped physics-step target delay for built-in implicit PD."""
+    chairs: dict | None = None
+    """Per-motion fixed-seat configuration, resolved from the motion directory or checkpoint."""
+
+    tracking_profile: str | None = None
+    """Optional isolated tracking objective/nominal-physics profile."""
 
     @property
     def num_joints(self) -> int:
@@ -70,10 +87,25 @@ class RobotSpec:
     @property
     def has_action_delay(self) -> bool:
         """Whether any actuator delays its command (then s_{t+1} also depends on a_{t-1})."""
+        config = self.actuation if self.actuation is not None else self.command_delay
+        if config is not None and config.get("delay_step_range", (0, 0))[1] > 0:
+            return True
         art = self.robot_cfg().articulation
-        return art is not None and any(act.delay_max_lag > 0 for act in art.actuators)
+        # mjlab 1.2 actuator configs predate delay support and have no such field.
+        return art is not None and any(getattr(act, "delay_max_lag", 0) > 0 for act in art.actuators)
 
 
 def get_robot(name: str) -> RobotSpec:
     """Load ``blinkmimic.<name>.<name>_constants.SPEC``."""
+    if name == "f1_25dof_motor_pd":
+        name = "f1_motor_pd"
+    if name == "f1_25dof_linkage":
+        name = "f1_linkage"
+    if name == "f1_25dof":
+        name = "f1"
     return importlib.import_module(f"blinkmimic.{name}.{name}_constants").SPEC
+
+
+def without_pushes(robot: RobotSpec) -> RobotSpec:
+    """Return a robot spec with scheduled root velocity kicks disabled."""
+    return replace(robot, dr=replace(robot.dr, push_interval_s=None))

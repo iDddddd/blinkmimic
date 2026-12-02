@@ -162,4 +162,5 @@ SPEC = RobotSpec(
     motion_dir=MOTION_DIR,
     motion_glob="*.csv",
     load_motion=load_lafan1_csv,
+    foot_bodies=("left_ankle_roll_link", "right_ankle_roll_link"),
 )

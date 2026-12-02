@@ -19,30 +19,54 @@ class Kinematics:
     def __init__(self, robot: RobotSpec, device: str):
         m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
         self.device = device
+        self.tracking_profile = robot.tracking_profile
+        self.tracked_bodies = robot.tracked_bodies
+        self.joint_names = robot.joint_names
+        self.contact_z = robot.contact_z
         tracked = robot.tracked_bodies
         jname_to_idx = {n: i for i, n in enumerate(robot.joint_names)}
         # moving bodies in tree order (mujoco orders parents before children)
         bodies, parent, joint_idx, axes, offs_p, offs_R = [], [], [], [], [], []
         mj_to_local = {}
+        # The closed-chain robot has auxiliary motor/rod branches that are not
+        # policy coordinates. Its tracked links all lie on the output-joint tree.
+        active_tree = None
+        if (robot.actuation or {}).get('type') == 'implicit_motor_pd':
+            active_tree = set()
+            for bid in [m.body(n).id for n in tracked] + [m.joint(n).bodyid[0] for n in robot.joint_names]:
+                while bid and bid not in active_tree:
+                    active_tree.add(bid)
+                    bid = m.body_parentid[bid]
         for b in range(1, m.nbody):
+            if active_tree is not None and b not in active_tree:
+                continue
             name = m.body(b).name
-            if m.body_jntnum[b] == 0:
-                continue  # fixed links are merged visually only; none are tracked
+            fixed = m.body_jntnum[b] == 0
+            if fixed and name not in tracked:
+                continue  # fold fixed intermediate links into the next moving body's transform
             jid = m.body_jntadr[b]
             mj_to_local[b] = len(bodies)
             bodies.append(name)
-            if m.jnt_type[jid] == mujoco.mjtJoint.mjJNT_FREE:
+            off_p, off_q = m.body_pos[b].copy(), m.body_quat[b].copy()
+            if not fixed and m.jnt_type[jid] == mujoco.mjtJoint.mjJNT_FREE:
                 parent.append(-1)
                 joint_idx.append(-1)
             else:
                 pb = m.body_parentid[b]
-                while pb not in mj_to_local:  # skip fixed parents
-                    raise RuntimeError(f"fixed parent for {name}")
+                while pb not in mj_to_local:
+                    if pb == 0:
+                        raise RuntimeError(f"no floating-base ancestor for {name}")
+                    # Child pose relative to its nearest moving ancestor. F1's
+                    # shoulders have fixed scapula links between active joints.
+                    pos, quat = np.empty(3), np.empty(4)
+                    mujoco.mju_mulPose(pos, quat, m.body_pos[pb], m.body_quat[pb], off_p, off_q)
+                    off_p, off_q = pos, quat
+                    pb = m.body_parentid[pb]
                 parent.append(mj_to_local[pb])
-                joint_idx.append(jname_to_idx[m.joint(jid).name])
-            axes.append(m.jnt_axis[jid].copy())
-            offs_p.append(m.body_pos[b].copy())
-            offs_R.append(m.body_quat[b].copy())
+                joint_idx.append(-1 if fixed else jname_to_idx[m.joint(jid).name])
+            axes.append(np.zeros(3) if fixed else m.jnt_axis[jid].copy())
+            offs_p.append(off_p)
+            offs_R.append(off_q)
         self.body_names = bodies
         self.parent = parent
         self.joint_idx = joint_idx
@@ -77,9 +101,9 @@ class Kinematics:
             Rp = Rs[par]
             pi = P[par] + mv3(Rp, self.off_p[i])
             R_off = mm3(Rp, self.off_R[i])
-            Ri = mm3(R_off, axis_angle_to_mat(self.axes[i], q[..., j]))
+            Ri = R_off if j < 0 else mm3(R_off, axis_angle_to_mat(self.axes[i], q[..., j]))
             axis_w = mv3(R_off, self.axes[i])
-            wi = W[par] + axis_w * qd[..., j : j + 1]
+            wi = W[par] if j < 0 else W[par] + axis_w * qd[..., j : j + 1]
             vi = V[par] + torch.cross(W[par], pi - P[par], dim=-1)
             P[i], Rs[i], V[i], W[i] = pi, Ri, vi, wi
         idx = range(self.num_bodies) if all_bodies else self.tracked_idx

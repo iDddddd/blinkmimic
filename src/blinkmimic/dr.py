@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import mujoco
 import torch
+import warp as wp
 from mjlab.envs.mdp import dr
 from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.managers.scene_entity_config import SceneEntityCfg
@@ -32,8 +33,14 @@ class DomainRandCfg:
     """Regex of the robot geoms that get it (None: every robot geom). Robot geoms win over the
     ground either by MuJoCo's max-of-pair rule (ground at the bottom of the range) or by priority."""
     joint_offset: dict[str, float] = field(default_factory=lambda: {".*": 0.01})
-    """Joint regex -> half-range (rad) of the encoder offset, per episode: the policy reads q + bias and
-    the PD target moves by -bias, as on a robot whose encoder zero is off."""
+    """Joint regex -> half-range (rad): observation subtracts the offset; PD target adds it."""
+    joint_offset_startup: bool = False
+    """Sample offsets once at startup instead of on every episode reset."""
+    startup_mass_range: tuple[float, float] | None = None
+    """Independent uniform density scales for all robot bodies, fixed after startup."""
+    joint_coulomb_range: tuple[float, float] | None = None
+    joint_viscous_range: tuple[float, float] | None = None
+    """Absolute per-joint frictionloss (Nm) and damping (Nm s/rad), independently sampled each reset."""
     com_mass_range: tuple[float, float] | None = None
     """None: ``com_body`` CoM offset once per env. Otherwise ``com_body`` is randomized per episode by
     pseudo-inertia: mass scale in this range and CoM shift in ``RobotSpec.com_range``."""
@@ -60,6 +67,24 @@ class DomainRandCfg:
     reset_joint_pos: float = 0.1
     reset_joint_vel: float = 0.0
     """Half-ranges of the offsets from the reference state at episode start."""
+
+    def __post_init__(self):
+        for name in ("startup_mass_range", "joint_coulomb_range", "joint_viscous_range"):
+            bounds = getattr(self, name)
+            if bounds is not None and (len(bounds) != 2 or not all(math.isfinite(x) for x in bounds)
+                                       or bounds[0] < 0 or bounds[0] > bounds[1]):
+                raise ValueError(f"Invalid {name}: {bounds}")
+        if self.startup_mass_range is not None:
+            if self.startup_mass_range[0] <= 0 or self.com_mass_range is not None or self.link_mass_range is not None:
+                raise ValueError("Startup mass scales must be positive and cannot mix with per-episode mass scales")
+        if self.joint_viscous_range is not None and self.damping_range is not None:
+            raise ValueError("Choose absolute viscous friction or damping scale, not both")
+
+
+def mass_body_names(robot):
+    """Stable source-MJCF order, shared by the randomizer and mirror augmentation."""
+    model = mujoco.MjModel.from_xml_path(robot.mjcf_path)
+    return [model.body(i).name for i in range(1, model.nbody)]
 
 
 def _match(patterns: dict[str, float], names, default: float = 0.0) -> list[float]:
@@ -112,6 +137,23 @@ class XiLayout:
             add("armature", [sum(c.armature_range) / 2] * J, [(c.armature_range[1] - c.armature_range[0]) / 2] * J)
         if c.damping_range is not None:
             add("damping", [sum(c.damping_range) / 2] * J, [(c.damping_range[1] - c.damping_range[0]) / 2] * J)
+        self.mass_bodies = mass_body_names(robot) if c.startup_mass_range is not None else []
+        if self.mass_bodies:
+            lo, hi = c.startup_mass_range
+            add("body_mass", [(lo + hi) / 2] * len(self.mass_bodies), [max((hi - lo) / 2, 1e-6)] * len(self.mass_bodies))
+        for name, bounds in (("joint_coulomb", c.joint_coulomb_range), ("joint_viscous", c.joint_viscous_range)):
+            if bounds is not None:
+                lo, hi = bounds
+                add(name, [(lo + hi) / 2] * J, [max((hi - lo) / 2, 1e-6)] * J)
+        delay = robot.actuation if robot.actuation is not None else robot.command_delay
+        if delay is not None and delay.get("delay_step_range", (0, 0))[1] > 0:
+            lo, hi = delay["delay_step_range"]
+            groups = delay["delay_groups"]
+            add("action_delay", [(lo + hi) / 2] * len(groups), [max((hi - lo) / 2, 1e-6)] * len(groups))
+        if robot.chairs is not None:
+            # Keep world chair coordinates unnormalized here. Each model call
+            # transforms them relative to its current (possibly imagined) root.
+            add("chair", [0.] * 8, [1.] * 8)
         if s.imu is not None:
             add("imu_tilt", [0.0, 0.0], [max(s.imu.tilt, 1e-6)] * 2)
             add("gyro_bias", [0.0] * 3, [max(s.imu.gyro_bias, 1e-6)] * 3)
@@ -120,7 +162,7 @@ class XiLayout:
             add("qd_tau_scale", [(lo + hi) / 2], [max((hi - lo) / 2, 1e-6)])
         self.dim = len(centers)
         self.center = torch.tensor(centers, device=device)
-        self.scale = torch.tensor(scales, device=device)
+        self.scale = torch.tensor(scales, device=device).clamp_min(1e-6)
 
     def normalize(self, xi: torch.Tensor) -> torch.Tensor:
         return (xi - self.center) / self.scale
@@ -150,7 +192,8 @@ class DomainRandomizer:
         self.ground_geoms = torch.nonzero(torch.as_tensor(sim.mj_model.geom_bodyid == 0, device=dev)).flatten()
         if c.solref_geoms is not None:
             self.solref_geoms = ent.indexing.geom_ids[[i for i, n in enumerate(geom_names) if re.fullmatch(c.solref_geoms, n)]]
-        self.dof_ids = ent.indexing.joint_v_adr
+        self.dof_ids = env.motor_pd.drive_vadr if getattr(env, "motor_pd", None) is not None else ent.indexing.joint_v_adr
+        self.mass_body_ids = ent.indexing.body_ids[[ent.body_names.index(b) for b in layout.mass_bodies]]
 
         # mjlab dr terms used per episode, with their resolved entity configs
         self._terms: list[tuple] = []
@@ -178,10 +221,24 @@ class DomainRandomizer:
             fields.add("body_ipos")
         if c.solref_geoms is not None:
             fields.add("geom_solref")
+        if c.startup_mass_range is not None:
+            # set_const writes only as many worlds as each destination owns.
+            # Expand derived inertia/contact constants too, not just mass itself.
+            fields.update(("body_mass", "body_inertia", "body_subtreemass",
+                           "body_invweight0", "dof_invweight0", "actuator_acc0"))
+        if c.joint_coulomb_range is not None:
+            fields.add("dof_frictionloss")
+        if c.joint_viscous_range is not None:
+            fields.add("dof_damping")
         for func, cfg, _ in self._terms:
             cfg.resolve(env.scene)
             fields.update(func.model_fields)
         self.recompute = max((func.recompute for func, _, _ in self._terms), default=RecomputeLevel.none)
+        if c.startup_mass_range is not None and sim.wp_model.stat.meaninertia.shape[0] != env.num_envs:
+            # This nested statistic is outside expand_model_fields' flat field API.
+            # Replace it before that call recreates graphs with the new addresses.
+            sim.wp_model.stat.meaninertia = wp.full((env.num_envs,), sim.mj_model.stat.meaninertia,
+                                                    dtype=wp.float32, device=sim.wp_device)
         sim.expand_model_fields(tuple(sorted(fields)))
 
     # ------------------------------------------------------------------ once per env
@@ -205,22 +262,58 @@ class DomainRandomizer:
             xi[:, self.layout.slices["solref"]] = sim.get_default_field("geom_solref")[self.solref_geoms[0]]
         if "qd_tau_scale" in self.layout.slices:
             xi[:, self.layout.slices["qd_tau_scale"]] = 1.0
+        if c.joint_offset_startup and not self.eval_mode:
+            xi[:, self.layout.slices["joint_offset"]] = (2 * torch.rand(N, self.J, device=dev) - 1) * self.joint_offset_half
+        if c.startup_mass_range is not None:
+            scales = torch.ones(N, len(self.mass_body_ids), device=dev)
+            if not self.eval_mode:
+                scales.uniform_(*c.startup_mass_range)
+            xi[:, self.layout.slices["body_mass"]] = scales
+            ids = self.mass_body_ids
+            sim.model.body_mass[:, ids] = sim.get_default_field("body_mass")[ids] * scales
+            sim.model.body_inertia[:, ids] = sim.get_default_field("body_inertia")[ids] * scales[..., None]
+            sim.recompute_constants(RecomputeLevel.set_const)
+        for name, field in (("joint_coulomb", "dof_frictionloss"), ("joint_viscous", "dof_damping")):
+            if name in self.layout.slices:
+                xi[:, self.layout.slices[name]] = sim.get_default_field(field)[self.dof_ids]
+
+    def _reset_joint_friction(self, xi, selection):
+        """Both eager ids and fixed-size CUDA masks preserve unselected model/context rows."""
+        masked = selection.dtype == torch.bool
+        n = xi.shape[0] if masked else len(selection)
+        for name, field, bounds in (("joint_coulomb", "dof_frictionloss", self.cfg.joint_coulomb_range),
+                                     ("joint_viscous", "dof_damping", self.cfg.joint_viscous_range)):
+            if bounds is None:
+                continue
+            values = torch.empty(n, self.J, device=xi.device).uniform_(*bounds)
+            sl = self.layout.slices[name]
+            if masked:
+                values = torch.where(selection[:, None], values, xi[:, sl])
+                xi[:, sl] = values
+                getattr(self.env.sim.model, field)[:, self.dof_ids] = values
+            else:
+                xi[selection, sl] = values
+                getattr(self.env.sim.model, field)[selection[:, None], self.dof_ids] = values
 
     # ------------------------------------------------------------------ per episode
     def reset_masked(self, xi: torch.Tensor, mask: torch.Tensor):
-        """reset() of the worlds where mask is true (joint offsets only; TrackingSim.reset_masked checks the config)."""
+        """Reset offsets/friction with a fixed-size mask; startup parameters stay fixed."""
         if self.eval_mode:
             return
-        sl = self.layout.slices["joint_offset"]
-        new = (2 * torch.rand(xi.shape[0], self.J, device=xi.device) - 1) * self.joint_offset_half
-        xi[:, sl] = torch.where(mask.unsqueeze(-1), new, xi[:, sl])
+        if not self.cfg.joint_offset_startup:
+            sl = self.layout.slices["joint_offset"]
+            new = (2 * torch.rand(xi.shape[0], self.J, device=xi.device) - 1) * self.joint_offset_half
+            xi[:, sl] = torch.where(mask.unsqueeze(-1), new, xi[:, sl])
+        self._reset_joint_friction(xi, mask)
 
     def reset(self, xi: torch.Tensor, env_ids: torch.Tensor):
         if self.eval_mode:
             return
         c, sim, env, L = self.cfg, self.env.sim, self.env, self.layout
         n, dev = len(env_ids), env.device
-        xi[env_ids, L.slices["joint_offset"]] = (2 * torch.rand(n, self.J, device=dev) - 1) * self.joint_offset_half
+        if not c.joint_offset_startup:
+            xi[env_ids, L.slices["joint_offset"]] = (2 * torch.rand(n, self.J, device=dev) - 1) * self.joint_offset_half
+        self._reset_joint_friction(xi, env_ids)
         if c.solref_geoms is not None:
             tc = torch.empty(n, 1, device=dev).uniform_(*c.solref_timeconst)
             dr_ = torch.empty(n, 1, device=dev).uniform_(*c.solref_dampratio)

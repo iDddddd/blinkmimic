@@ -28,9 +28,23 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
-                 obs_state_dim: int | None = None):  # fmt: skip
+                 obs_state_dim: int | None = None, *, motor_effort: bool = False, ankle_chair: bool = False, seat_slide: bool = False,
+                 validity: bool = False, foot_landing: bool = False, self_collision: bool = False,
+                 motor_effort_components: bool = False):  # fmt: skip
         self.T, self.N, self.device = T, N, device
         self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim)
+        if validity:
+            self.fields['valid'] = ((), torch.bool)
+        if motor_effort:
+            self.fields['motor_effort'] = ((5,) if motor_effort_components else (), torch.float32)
+        if seat_slide:
+            self.fields['seat_slide'] = ((), torch.float32)
+        if self_collision:
+            self.fields['self_collision'] = ((), torch.float32)
+        if foot_landing:
+            self.fields['foot_landing'] = ((), torch.float32)
+        if ankle_chair:
+            self.fields['ankle_chair'] = ((), torch.float32)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -90,9 +104,21 @@ class ReplayBuffer:
         rows = self._row(ages)
         e = env.unsqueeze(-1).expand_as(rows)
         out = {key: self.data[key][rows, e] for key in ("s", "s1", "a", "a_prev", "xi", "cut")}
+        if 'motor_effort' in self.data:
+            out['motor_effort'] = self.data['motor_effort'][rows, e]
+        if 'seat_slide' in self.data:
+            out['seat_slide'] = self.data['seat_slide'][rows, e]
+        if 'self_collision' in self.data:
+            out['self_collision'] = self.data['self_collision'][rows, e]
+        if 'foot_landing' in self.data:
+            out['foot_landing'] = self.data['foot_landing'][rows, e]
+        if 'ankle_chair' in self.data:
+            out['ankle_chair'] = self.data['ankle_chair'][rows, e]
         # transition j is valid if the state stayed continuous (no episode end, no push) after 0..j-1
         d = out["cut"].float()
         mask = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), 1 - d[:, :-1]), -1), -1)
+        if 'valid' in self.data:
+            mask = mask * self.data['valid'][rows, e]
         out["mask"] = mask
         return out
 

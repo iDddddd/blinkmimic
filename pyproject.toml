@@ -16,7 +16,11 @@ dependencies = [
   "torch>=2.7.0",
   "matplotlib",
   "pillow",
+  "swanlab>=0.10.4,<1",
 ]
+
+[project.optional-dependencies]
+motion-planning = ["osqp>=1.0,<2", "scipy>=1.14"]
 
 [tool.uv]
 required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
